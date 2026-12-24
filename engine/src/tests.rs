@@ -2276,6 +2276,13 @@ fn aider_session_states_history_and_discovery() {
     assert_eq!(s.state, Some(State::Idle));
     assert_eq!(s.session_id.as_deref(), Some("aider-2026-12-25-00-30-00"));
 
+    // Local slash command with multiline output (e.g. `/git status`) after header only stays Idle.
+    let git_only = format!("{header}\n#### /git status\n> On branch main\nnothing to commit, working tree clean\n");
+    fs::write(&path, &git_only).unwrap();
+    let s = aider::parse(&path, 150);
+    assert_eq!(s.state, Some(State::Idle));
+    assert_eq!(s.last_message, None);
+
     // User prompt -> Working + title.
     let working = format!("{header}\n#### fix the parser  \n#### second line\n");
     fs::write(&path, &working).unwrap();
@@ -2284,31 +2291,34 @@ fn aider_session_states_history_and_discovery() {
     assert_eq!(s.title.as_deref(), Some("fix the parser"));
     assert_eq!(s.last_message, None);
 
-    // Assistant reply + cost blockquote -> Waiting + last_message.
-    let waiting = format!("{working}\nFixed the parser in `lib.rs`.\n\n> Tokens: 1.2k sent, 120 received.\n");
+    // Assistant reply with fenced `#### ` heading + cost blockquote -> Waiting + full reply kept.
+    let waiting = format!(
+        "{working}\nFixed the parser in `lib.rs`.\n```md\n#### heading inside fence\n> quoted\n```\n\n> Tokens: 1.2k sent, 120 received.\nmultiline cost footer\n"
+    );
     fs::write(&path, &waiting).unwrap();
     let s = aider::parse(&path, 300);
     assert_eq!(s.state, Some(State::Waiting));
-    assert_eq!(s.last_message.as_deref(), Some("Fixed the parser in `lib.rs`."));
+    let expected_reply = "Fixed the parser in `lib.rs`.\n```md\n#### heading inside fence\n> quoted\n```";
+    assert_eq!(s.last_message.as_deref(), Some(expected_reply));
 
-    // Local slash command does not leave Aider stuck on Working.
-    let slash = format!("{waiting}\n#### /add src/main.rs\n> Added src/main.rs to the chat\n");
+    // Local slash command with multiline output does not overwrite last_message or stick on Working.
+    let slash = format!("{waiting}\n#### /git status\n> On branch main\nnothing to commit\n");
     fs::write(&path, &slash).unwrap();
     let s = aider::parse(&path, 350);
     assert_eq!(s.state, Some(State::Waiting));
-    assert_eq!(s.last_message.as_deref(), Some("Fixed the parser in `lib.rs`."));
+    assert_eq!(s.last_message.as_deref(), Some(expected_reply));
 
     // `/ask <prompt>` starts a new LLM turn -> Working.
     let ask = format!("{slash}\n#### /ask how does auth work?\n");
     fs::write(&path, &ask).unwrap();
     assert_eq!(aider::parse(&path, 400).state, Some(State::Working));
 
-    // History returns user/agent turns without blockquote tool banners.
+    // History returns user/agent turns without blockquote tool banners or command output.
     let chat = aider::history(&path).unwrap();
     assert_eq!(chat.messages.len(), 4);
     assert_eq!(chat.messages[0].text, "fix the parser\nsecond line");
-    assert_eq!(chat.messages[1].text, "Fixed the parser in `lib.rs`.");
-    assert_eq!(chat.messages[2].text, "/add src/main.rs");
+    assert_eq!(chat.messages[1].text, expected_reply);
+    assert_eq!(chat.messages[2].text, "/git status");
     assert_eq!(chat.messages[3].text, "/ask how does auth work?");
 
     // Session file discovery: git root from subdir (guessed) and explicit `--chat-history-file` (exact).

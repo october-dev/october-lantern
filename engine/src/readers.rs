@@ -1307,12 +1307,16 @@ pub mod aider {
         let mut blocks = Vec::new();
         let mut user_lines: Vec<String> = Vec::new();
         let mut agent_lines: Vec<String> = Vec::new();
+        let mut awaiting_reply = false;
+        let mut in_code_fence = false;
+        let mut prev_blank = true;
 
-        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>| {
+        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>, awaiting: &mut bool| {
             if !lines.is_empty() {
                 let text = lines.join("\n").trim().to_string();
                 lines.clear();
                 if !text.is_empty() {
+                    *awaiting = starts_llm_turn(&text);
                     blocks.push(Block::User(text));
                 }
             }
@@ -1329,27 +1333,54 @@ pub mod aider {
 
         for raw in session_body.lines() {
             let line = raw.trim_end_matches('\r');
+            let trimmed = line.trim_start();
+            if awaiting_reply && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+                flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
+                in_code_fence = !in_code_fence;
+                agent_lines.push(line.to_string());
+                prev_blank = false;
+                continue;
+            }
+            if in_code_fence {
+                agent_lines.push(line.to_string());
+                prev_blank = false;
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("#### ") {
                 flush_agent(&mut blocks, &mut agent_lines);
                 let cleaned = rest.strip_suffix("  ").unwrap_or(rest);
                 user_lines.push(cleaned.to_string());
+                prev_blank = false;
             } else if line == "####" {
                 flush_agent(&mut blocks, &mut agent_lines);
                 user_lines.push(String::new());
+                prev_blank = false;
             } else if line.starts_with('>') {
-                flush_user(&mut blocks, &mut user_lines);
-                flush_agent(&mut blocks, &mut agent_lines);
+                flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
+                if prev_blank || !awaiting_reply {
+                    // Aider writes tool/cost banners (`> Tokens: ...`, `> Applied edit...`) after
+                    // a blank line; any continuation lines belong to that tool output, not a reply.
+                    flush_agent(&mut blocks, &mut agent_lines);
+                    awaiting_reply = false;
+                } else {
+                    agent_lines.push(line.to_string());
+                }
+                prev_blank = false;
             } else if line.trim().is_empty() {
-                flush_user(&mut blocks, &mut user_lines);
+                flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
                 if !agent_lines.is_empty() {
                     agent_lines.push(String::new());
                 }
+                prev_blank = true;
             } else {
-                flush_user(&mut blocks, &mut user_lines);
-                agent_lines.push(line.to_string());
+                flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
+                if awaiting_reply {
+                    agent_lines.push(line.to_string());
+                }
+                prev_blank = false;
             }
         }
-        flush_user(&mut blocks, &mut user_lines);
+        flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
         flush_agent(&mut blocks, &mut agent_lines);
         blocks
     }
