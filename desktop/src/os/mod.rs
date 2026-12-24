@@ -359,13 +359,19 @@ pub fn package_managed_dir(dir: &Path) -> bool {
     dir.join(".package-managed").is_file() || (dir.starts_with("/usr") && !dir.starts_with("/usr/local")) || dir.starts_with("/app")
 }
 
+/// Whether `LANTERN_PACKAGE_MANAGED` is set to `1` or `true` in the environment on Linux.
+pub fn package_managed_env() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("LANTERN_PACKAGE_MANAGED").is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 /// Whether this running Lantern is managed by a Linux package manager (`LANTERN_PACKAGE_MANAGED=1`
 /// or installed under a package-managed directory).
 pub fn package_managed() -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
-    if std::env::var_os("LANTERN_PACKAGE_MANAGED").is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")) {
+    if package_managed_env() {
         return true;
     }
     std::env::current_exe().ok().and_then(|exe| exe.parent().map(package_managed_dir)).unwrap_or(false)

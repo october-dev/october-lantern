@@ -98,6 +98,13 @@ pub fn autostart_enabled() -> bool {
 #[cfg(windows)]
 pub use crate::os::{autostart_enabled, autostart_executable};
 #[cfg(target_os = "linux")]
+fn autostart_desktop_entry(executable: &Path, package_managed_env: bool) -> String {
+    let executable =
+        executable.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$").replace('%', "%%");
+    let exec = if package_managed_env { format!("env LANTERN_PACKAGE_MANAGED=1 \"{executable}\"") } else { format!("\"{executable}\"") };
+    format!("[Desktop Entry]\nType=Application\nName=October Lantern\nExec={exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
+}
+#[cfg(target_os = "linux")]
 pub fn autostart_executable(enable: bool, executable: &Path) -> Result<()> {
     let path = autostart_path();
     if !enable {
@@ -106,14 +113,21 @@ pub fn autostart_executable(enable: bool, executable: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    let executable =
-        executable.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$").replace('%', "%%");
-    private_write(&path, format!("[Desktop Entry]\nType=Application\nName=October Lantern\nExec=\"{executable}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n").as_bytes())
+    private_write(&path, autostart_desktop_entry(executable, crate::os::package_managed_env()).as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autostart_entry_preserves_package_managed_env_when_set() {
+        let exe = Path::new("/opt/october-lantern/october-lantern");
+        let plain = autostart_desktop_entry(exe, false);
+        assert!(plain.contains("Exec=\"/opt/october-lantern/october-lantern\"\n"));
+        let managed = autostart_desktop_entry(exe, true);
+        assert!(managed.contains("Exec=env LANTERN_PACKAGE_MANAGED=1 \"/opt/october-lantern/october-lantern\"\n"));
+    }
     #[test]
     fn old_settings_files_still_load() {
         // The earlier window's own fields (theme, scale, compact…) are ignored; the rest default.
