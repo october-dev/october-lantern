@@ -7,7 +7,7 @@ if (-not $IsWindows -and $PSVersionTable.PSEdition -eq 'Core') { throw 'This scr
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Install stable Rust from https://rustup.rs' }
 
 $BuildProfile = if ($Debug) { 'debug' } else { 'release' }
-$Flags = if ($Debug) { @('--locked') } else { @('--locked', '--release') }
+$Flags = @(if ($Debug) { '--locked' } else { '--locked', '--release' })
 # Shared target folder avoids rebuilding dependencies used by both Rust executables.
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $Root 'build\target' }
 foreach ($crate in 'engine', 'desktop') {
