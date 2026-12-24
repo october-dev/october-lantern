@@ -295,6 +295,170 @@ fn gemini_replay_and_states() {
     assert_eq!(gemini::parse(&path, 0).state, Some(State::Working));
 }
 
+#[test]
+fn grok_records_and_states() {
+    use crate::history::Role;
+    use crate::readers::grok;
+    let dir = temp_dir("grok");
+    let path = dir.join("updates.jsonl");
+    // Redacted copies of real `updates.jsonl` lines: the `{timestamp, method, params}` envelope,
+    // `turn_completed` on `_x.ai/session/update` with `prompt_id` and `stop_reason`.
+    let ask = r#"{"timestamp":1787811120,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"rename the file"},"_meta":{"modelId":"grok-4.5","promptIndex":0}},"_meta":{"eventId":"g1-1","agentTimestampMs":1787811120000}}}"#;
+    let thought = r#"{"timestamp":1787811130,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning the rename"}},"_meta":{"eventId":"g1-2","agentTimestampMs":1787811130000}}}"#;
+    let narrate = r#"{"timestamp":1787811135,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me look."}},"_meta":{"eventId":"g1-3","agentTimestampMs":1787811135000}}}"#;
+    let call = r#"{"timestamp":1787811140,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"run_terminal_command","rawInput":{"command":"mv a b","description":"rename the file"}},"_meta":{"eventId":"g1-4","agentTimestampMs":1787811140000}}}"#;
+    let call_update = r#"{"timestamp":1787811150,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"},"_meta":{"eventId":"g1-5","agentTimestampMs":1787811150000}}}"#;
+    let chunk1 = r#"{"timestamp":1787811160,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Renamed "}},"_meta":{"eventId":"g1-6","agentTimestampMs":1787811160000}}}"#;
+    let chunk2 = r#"{"timestamp":1787811170,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the file."}},"_meta":{"eventId":"g1-7","agentTimestampMs":1787811170000}}}"#;
+    // Trailing bookkeeping after the final text: real turns run hooks before `turn_completed`.
+    let hook = r#"{"timestamp":1787811175,"method":"_x.ai/session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"hook_execution","event_name":"session_start","runs":[{"name":"global/settings:session_start[0].hooks[0]","status":{"status":"success","elapsed_ms":4}}]},"_meta":{"eventId":"g1-8","agentTimestampMs":1787811175000}}}"#;
+    let done = r#"{"timestamp":1787811180,"method":"_x.ai/session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"turn_completed","prompt_id":"p1","stop_reason":"end_turn","elapsed_ms":1000},"_meta":{"eventId":"g1-9","agentTimestampMs":1787811180000}}}"#;
+    let failed = r#"{"timestamp":1787811190,"method":"_x.ai/session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"turn_completed","prompt_id":"p2","stop_reason":"error","agent_result":"API error (status 402): usage balance exhausted","elapsed_ms":621},"_meta":{"eventId":"g1-9","agentTimestampMs":1787811190000}}}"#;
+    // A background-task completion: a `user_message_chunk` for the model only, which still
+    // starts a turn (real sessions show the model's thoughts following it).
+    let hidden = r#"{"timestamp":1787811200,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"<system-reminder>Background task \"watch\" completed (exit code: 0).</system-reminder>"},"_meta":{"modelId":"grok-4.5","promptIndex":8,"hideFromScrollback":true}},"_meta":{"eventId":"g1-10","agentTimestampMs":1787811200000}}}"#;
+    // A second prompt, stopped before Grok says anything: a completion with no text and no result.
+    let ask_again = r#"{"timestamp":1787811210,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"try again"},"_meta":{"modelId":"grok-4.5","promptIndex":1}},"_meta":{"eventId":"g1-11","agentTimestampMs":1787811210000}}}"#;
+    let cancelled = r#"{"timestamp":1787811220,"method":"_x.ai/session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"turn_completed","prompt_id":"p3","stop_reason":"cancelled","elapsed_ms":300},"_meta":{"eventId":"g1-12","agentTimestampMs":1787811220000}}}"#;
+    // The reader skips a line that isn't JSON, which would hide a broken fixture.
+    for line in [ask, thought, narrate, call, call_update, chunk1, chunk2, hook, done, failed, hidden, ask_again, cancelled] {
+        serde_json::from_str::<serde_json::Value>(line).unwrap();
+    }
+    let hook_json: serde_json::Value = serde_json::from_str(hook).unwrap();
+    assert_eq!(hook_json["params"]["update"]["sessionUpdate"], "hook_execution");
+
+    // A reminder alone starts a turn: the model answers next.
+    fs::write(&path, format!("{hidden}\n")).unwrap();
+    assert_eq!(grok::parse(&path, 0).state, Some(State::Working));
+    fs::write(&path, format!("{ask}\n{thought}\n{call}\n{call_update}\n")).unwrap();
+    assert_eq!(grok::parse(&path, 0).state, Some(State::Working));
+    // Text → tool call → text → hook → done: only the last text is the message.
+    fs::write(&path, format!("{ask}\n{thought}\n{narrate}\n{call}\n{call_update}\n{chunk1}\n{chunk2}\n{hook}\n{done}\n")).unwrap();
+    let s = grok::parse(&path, 0);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("Renamed the file."));
+    assert_eq!(s.title.as_deref(), Some("rename the file"));
+    assert_eq!(s.session_id.as_deref(), Some("g1"));
+    assert_eq!(s.since, Some(1_787_811_180_000));
+    // An error turn shows the error Grok recorded.
+    fs::write(&path, format!("{ask}\n{thought}\n{failed}\n")).unwrap();
+    let s = grok::parse(&path, 0);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("API error (status 402): usage balance exhausted"));
+    // The chat shows the error too, after the prompt, as its own entry.
+    let chat = grok::history(&path).expect("the fixture reads").messages;
+    assert_eq!(chat.len(), 2, "the prompt and the error: {chat:?}");
+    assert!(matches!(chat[0].role, Role::User));
+    assert!(matches!(chat[1].role, Role::Agent));
+    assert_eq!(chat[1].text, "API error (status 402): usage balance exhausted");
+    assert_eq!(chat[1].at, Some(crate::model::iso(1_787_811_190_000)));
+    assert_eq!(chat[1].id, Some(format!("{}.result", ask.len() + thought.len() + 2)));
+    // An error turn's own text never becomes a later turn's message: the next turn ends with
+    // nothing to say, so there is no last message.
+    fs::write(&path, format!("{ask}\n{narrate}\n{failed}\n{ask_again}\n{cancelled}\n")).unwrap();
+    let s = grok::parse(&path, 0);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message, None, "not the earlier turn's narration");
+    // A reminder after the turn starts the next one; the title stays the user's words.
+    fs::write(&path, format!("{ask}\n{done}\n{hidden}\n")).unwrap();
+    let s = grok::parse(&path, 0);
+    assert_eq!(s.state, Some(State::Working));
+    assert_eq!(s.title.as_deref(), Some("rename the file"));
+}
+
+#[test]
+fn grok_history_joins_chunks_and_skips_hidden() {
+    use crate::history::Role;
+    use crate::readers::grok;
+    let dir = temp_dir("grok-history");
+    let path = dir.join("updates.jsonl");
+    let ask = r#"{"timestamp":1787811120,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"rename the file"},"_meta":{"modelId":"grok-4.5","promptIndex":0}},"_meta":{"eventId":"g1-1","agentTimestampMs":1787811120000}}}"#;
+    let thought = r#"{"timestamp":1787811130,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning"}},"_meta":{"eventId":"g1-2","agentTimestampMs":1787811130000}}}"#;
+    let call = r#"{"timestamp":1787811140,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"run_terminal_command","rawInput":{"command":"mv a b","description":"rename the file"}},"_meta":{"eventId":"g1-3","agentTimestampMs":1787811140000}}}"#;
+    let read = r#"{"timestamp":1787811145,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"tool_call","toolCallId":"call-2","title":"read_file","rawInput":{"target_file":"/tmp/notes.md"}},"_meta":{"eventId":"g1-4","agentTimestampMs":1787811145000}}}"#;
+    let call_update = r#"{"timestamp":1787811150,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"},"_meta":{"eventId":"g1-5","agentTimestampMs":1787811150000}}}"#;
+    let chunk1 = r#"{"timestamp":1787811160,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Renamed "}},"_meta":{"eventId":"g1-6","agentTimestampMs":1787811160000}}}"#;
+    let chunk2 = r#"{"timestamp":1787811170,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the file."}},"_meta":{"eventId":"g1-7","agentTimestampMs":1787811170000}}}"#;
+    let hidden = r#"{"timestamp":1787811190,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"<system-reminder>done</system-reminder>"},"_meta":{"hideFromScrollback":true}},"_meta":{"eventId":"g1-8","agentTimestampMs":1787811190000}}}"#;
+    for line in [ask, thought, call, read, call_update, chunk1, chunk2, hidden] {
+        serde_json::from_str::<serde_json::Value>(line).unwrap();
+    }
+    fs::write(&path, format!("{ask}\n{thought}\n{call}\n{read}\n{call_update}\n{chunk1}\n{chunk2}\n{hidden}\n")).unwrap();
+    let chat = grok::history(&path).expect("the fixture reads");
+    assert!(chat.whole);
+    assert_eq!(chat.messages.len(), 4, "prompt, two tool calls and one joined reply: {:?}", chat.messages);
+    assert!(matches!(chat.messages[0].role, Role::User));
+    assert_eq!(chat.messages[0].text, "rename the file");
+    assert_eq!(chat.messages[0].id.as_deref(), Some("0.0"));
+    assert_eq!(chat.messages[0].at, Some(crate::model::iso(1_787_811_120_000)));
+    assert!(matches!(chat.messages[1].role, Role::Tool));
+    assert!(chat.messages[1].text.contains("run_terminal_command"), "the tool call is described: {}", chat.messages[1].text);
+    assert!(chat.messages[1].text.contains("rename the file"), "with its description: {}", chat.messages[1].text);
+    assert!(matches!(chat.messages[2].role, Role::Tool));
+    assert!(chat.messages[2].text.contains("read_file"), "the read is described: {}", chat.messages[2].text);
+    assert!(chat.messages[2].text.contains("notes.md"), "with its file: {}", chat.messages[2].text);
+    assert!(matches!(chat.messages[3].role, Role::Agent));
+    assert_eq!(chat.messages[3].text, "Renamed the file.");
+}
+
+#[test]
+fn grok_session_file_skips_hidden_and_matches_cwd() {
+    use crate::readers::grok;
+    use std::time::{Duration, SystemTime};
+    assert_eq!(grok::encode("/a b"), "%2Fa%20b");
+    let dir = temp_dir("grok-sessions");
+    let work = dir.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let cwd = work.canonicalize().unwrap().to_string_lossy().into_owned();
+    let sessions = dir.join("sessions");
+    // The search index at the root is not a session directory.
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(sessions.join("session_search.sqlite"), b"not a directory").unwrap();
+    let bucket = sessions.join(grok::encode(&cwd));
+    let line = r#"{"timestamp":1787811120,"method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}}}}"#;
+    serde_json::from_str::<serde_json::Value>(line).unwrap();
+    // Serialized, not interpolated: a Windows cwd's backslashes are JSON escapes.
+    let summary = |id: &str, cwd: &str| serde_json::json!({"info": {"id": id, "cwd": cwd}}).to_string();
+    let child_summary = |id: &str, cwd: &str| serde_json::json!({"info": {"id": id, "cwd": cwd}, "session_kind": "subagent"}).to_string();
+    let hidden_summary = |id: &str, cwd: &str| serde_json::json!({"info": {"id": id, "cwd": cwd}, "hidden": true}).to_string();
+    let other_summary = serde_json::json!({"info": {"id": "44444444-4444-4444-4444-444444444444", "cwd": "/elsewhere"}}).to_string();
+    let make = |id: &str, summary: &str| {
+        let session = bucket.join(id);
+        fs::create_dir_all(&session).unwrap();
+        let log = session.join("updates.jsonl");
+        fs::write(&log, format!("{line}\n")).unwrap();
+        fs::write(session.join("summary.json"), summary).unwrap();
+        log
+    };
+    let live = make("11111111-1111-1111-1111-111111111111", &summary("11111111-1111-1111-1111-111111111111", &cwd));
+    // A newer subagent child in the same bucket is never picked...
+    let child = make("22222222-2222-2222-2222-222222222222", &child_summary("22222222-2222-2222-2222-222222222222", &cwd));
+    // ...nor an explicitly hidden session, however new...
+    let hid = make("33333333-3333-3333-3333-333333333333", &hidden_summary("33333333-3333-3333-3333-333333333333", &cwd));
+    // ...nor a session whose summary names another cwd, however new.
+    let other = make("44444444-4444-4444-4444-444444444444", &other_summary);
+    let stamp = |path: &PathBuf, secs_ago: u64| {
+        let t = SystemTime::now() - Duration::from_secs(secs_ago);
+        fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    };
+    stamp(&live, 100);
+    stamp(&child, 10);
+    stamp(&hid, 5);
+    stamp(&other, 1);
+    let found = grok::session_file_in(&sessions, &work, 0);
+    assert_eq!(found.as_deref(), Some(live.as_path()), "only the live session on this cwd matches");
+    // The encoded folder gone (a cwd Grok saw before a symlink changed): a session elsewhere
+    // still matches by its own cwd.
+    fs::remove_dir_all(&bucket).unwrap();
+    let stray_dir = sessions.join("stale-bucket").join("55555555-5555-5555-5555-555555555555");
+    fs::create_dir_all(&stray_dir).unwrap();
+    let stray = stray_dir.join("updates.jsonl");
+    fs::write(&stray, format!("{line}\n")).unwrap();
+    fs::write(stray_dir.join("summary.json"), summary("55555555-5555-5555-5555-555555555555", &cwd)).unwrap();
+    let fallback = grok::session_file_in(&sessions, &work, 0);
+    assert_eq!(fallback.as_deref(), Some(stray.as_path()), "the fallback scan matches by the summary's cwd");
+}
+
 pub(crate) fn agent_for(pid: u32, start_time: u64, tty: Option<&str>) -> Agent {
     Agent {
         id: format!("claude:{pid}:{start_time}"),
@@ -1618,6 +1782,487 @@ fn opencode_history_coverage_holds_while_opencode_writes() {
     assert_eq!(partial.messages.last().map(|m| m.text.as_str()), Some("m80"));
 }
 
+/// Goose status and history from a current database: the session is matched by its own
+/// `working_dir`, archived, scheduled and child sessions are excluded even when newer, an
+/// assistant reply is your turn, and anything after it is working again.
+#[test]
+fn goose_status_and_history_from_a_current_database() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-current");
+    let db = dir.join("sessions.db");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
+         INSERT INTO schema_version VALUES(18);
+         CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT, description TEXT, working_dir TEXT,
+           created_at TIMESTAMP, session_type TEXT DEFAULT 'user', archived_at TIMESTAMP, parent_session_id TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT,
+           role TEXT, content_json TEXT, created_timestamp INTEGER, metadata_json TEXT);",
+    )
+    .unwrap();
+    let dir_s = cwd.to_string_lossy().into_owned();
+    let session = |id: &str, dir: &str, kind: &str, archived: Option<&str>, parent: Option<&str>| {
+        c.execute(
+            "INSERT INTO sessions(id, name, description, working_dir, created_at, session_type, archived_at, parent_session_id) \
+             VALUES(?1, 'main', '', ?2, '2026-11-01 00:00:00', ?3, ?4, ?5)",
+            rusqlite::params![id, dir, kind, archived, parent],
+        )
+        .unwrap();
+    };
+    // Each decoy is newer than the real session, and each is excluded for its own reason.
+    session("20261101_1", &dir_s, "user", None, None);
+    session("20261101_2", &dir_s, "user", Some("2026-11-02 00:00:00"), None);
+    session("20261101_3", &dir_s, "scheduled", None, None);
+    session("20261101_4", &dir_s, "user", None, Some("20261101_1"));
+    session("20261101_5", "/elsewhere", "user", None, None);
+    let message = |session: &str, mid: &str, role: &str, content: &str, at: i64, meta: &str| {
+        c.execute(
+            "INSERT INTO messages(message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![mid, session, role, content, at, meta],
+        )
+        .unwrap();
+    };
+    let t = 1_791_000_000i64;
+    message("20261101_1", "msg_a_1", "user", r#"[{"type":"text","text":"list the files"}]"#, t, "{}");
+    message(
+        "20261101_1",
+        "msg_a_2",
+        "assistant",
+        r#"[{"type":"toolRequest","id":"r1","toolCall":{"status":"success","value":{"name":"shell","arguments":{"command":"ls"}}}}]"#,
+        t + 1,
+        "{}",
+    );
+    message("20261101_1", "msg_a_3", "assistant", r#"[{"type":"thinking","thinking":"hmm"}]"#, t + 2, "{}");
+    message("20261101_1", "msg_a_4", "assistant", r#"[{"type":"text","text":"three files"}]"#, t + 3, "{}");
+    message("20261101_2", "msg_x_1", "user", r#"[{"type":"text","text":"archived"}]"#, t + 100, "{}");
+    message("20261101_3", "msg_y_1", "user", r#"[{"type":"text","text":"scheduled"}]"#, t + 100, "{}");
+    message("20261101_4", "msg_z_1", "user", r#"[{"type":"text","text":"child"}]"#, t + 100, "{}");
+    message("20261101_5", "msg_w_1", "user", r#"[{"type":"text","text":"elsewhere"}]"#, t + 100, "{}");
+
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("20261101_1"));
+    assert_eq!(status.title.as_deref(), Some("main"));
+    assert_eq!(status.state, Some(State::Waiting));
+    assert_eq!(status.last_message.as_deref(), Some("three files"));
+
+    let chat = goose::history_in(&db, &cwd, 0).unwrap();
+    assert!(chat.complete, "four messages: the whole session");
+    assert_eq!(chat.messages.len(), 3, "thinking is not conversation");
+    assert!(matches!(chat.messages[0].role, history::Role::User));
+    assert_eq!(chat.messages[0].text, "list the files");
+    assert_eq!(chat.messages[0].id.as_deref(), Some("msg_a_1.0"));
+    assert!(chat.messages[0].at.is_some(), "entries carry their message's time");
+    assert!(matches!(chat.messages[1].role, history::Role::Tool));
+    assert!(chat.messages[1].text.contains("shell"), "{}", chat.messages[1].text);
+    assert_eq!(chat.messages[2].text, "three files");
+
+    // A new prompt is working again; a tool call mid-turn is working too.
+    message("20261101_1", "msg_a_5", "user", r#"[{"type":"text","text":"and again"}]"#, t + 4, "{}");
+    assert_eq!(goose::status_in(&db, &cwd, 0).unwrap().state, Some(State::Working));
+    // Built as JSON, so a stray brace can't silently void the tool call again.
+    let tool_reply = serde_json::json!([
+        {"type": "text", "text": "on it"},
+        {"type": "toolRequest", "id": "r2", "toolCall": {"status": "success", "value": {"name": "shell", "arguments": {}}}},
+    ])
+    .to_string();
+    message("20261101_1", "msg_a_6", "assistant", &tool_reply, t + 5, "{}");
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.state, Some(State::Working), "a tool call means mid-turn, even with text");
+    assert_eq!(status.last_message, None);
+    // The tool call is parsed, not dropped as malformed JSON: it shows in the chat.
+    let chat = goose::history_in(&db, &cwd, 0).unwrap();
+    assert!(
+        chat.messages
+            .iter()
+            .any(|m| m.id.as_deref() == Some("msg_a_6.1") && matches!(m.role, history::Role::Tool) && m.text.contains("shell")),
+        "the tool call is parsed and appears in history: {:?}",
+        chat.messages.iter().map(|m| &m.id).collect::<Vec<_>>()
+    );
+
+    // A message goose itself hides stays out of the chat.
+    message("20261101_1", "msg_a_7", "user", r#"[{"type":"text","text":"hidden context"}]"#, t + 6, r#"{"userVisible":false}"#);
+    let chat = goose::history_in(&db, &cwd, 0).unwrap();
+    assert!(!chat.messages.iter().any(|m| m.text.contains("hidden context")), "userVisible:false is not conversation");
+}
+
+/// An old Goose database: no `schema_version`, none of the newer columns, millisecond clocks.
+/// The title falls back to the first user text, and ids fall back to the row.
+#[test]
+fn goose_reads_an_old_database_without_the_new_columns() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-old");
+    let db = dir.join("sessions.db");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY, description TEXT, working_dir TEXT, created_at TIMESTAMP);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
+           content_json TEXT, created_timestamp INTEGER);",
+    )
+    .unwrap();
+    c.execute("INSERT INTO sessions VALUES('20260101_1','',?1,'2026-01-01 00:00:00')", [cwd.to_string_lossy().into_owned()]).unwrap();
+    c.execute(
+        "INSERT INTO messages(session_id, role, content_json, created_timestamp) VALUES('20260101_1','user',?1,1767225600000)",
+        [r#"[{"type":"text","text":"first line\nsecond line"}]"#],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO messages(session_id, role, content_json, created_timestamp) VALUES('20260101_1','assistant',?1,1767225660000)",
+        [r#"[{"type":"text","text":"old reply"}]"#],
+    )
+    .unwrap();
+
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("20260101_1"));
+    assert_eq!(status.title.as_deref(), Some("first line"), "no name column: the first prompt names it");
+    assert_eq!(status.state, Some(State::Waiting));
+    assert_eq!(status.since, Some(1_767_225_660_000), "millisecond clocks are normalized, not divided twice");
+    assert_eq!(status.last_message.as_deref(), Some("old reply"));
+
+    let chat = goose::history_in(&db, &cwd, 0).unwrap();
+    assert!(chat.complete);
+    assert_eq!(chat.messages.len(), 2);
+    assert_eq!(chat.messages[0].id.as_deref(), Some("1.0"), "no message_id column: the row is the id");
+}
+
+/// A database from a newer Goose is read as long as the tables and columns the reader needs are
+/// there; an unreadable one, or one without them, is a failed read.
+#[test]
+fn goose_reads_newer_versions_and_fails_on_unreadable_databases() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-unknown");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+
+    let db = dir.join("sessions.db");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
+         INSERT INTO schema_version VALUES(99);
+         CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT, working_dir TEXT, created_at TIMESTAMP, session_type TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT,
+           role TEXT, content_json TEXT, created_timestamp INTEGER, metadata_json TEXT);",
+    )
+    .unwrap();
+    c.execute("INSERT INTO sessions VALUES('20261101_1','new',?1,'2026-11-01 00:00:00','user')", [cwd.to_string_lossy().into_owned()])
+        .unwrap();
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("20261101_1"), "schema 99 with the columns the reader needs is read");
+    assert_eq!(status.state, Some(State::Idle), "no messages yet");
+    assert!(goose::history_in(&db, &cwd, 0).is_some());
+    drop(c);
+
+    fs::write(&db, b"not a database").unwrap();
+    assert!(goose::status_in(&db, &cwd, 0).is_none(), "an unreadable database is a failed read");
+    assert!(goose::history_in(&db, &cwd, 0).is_none());
+
+    let db = dir.join("other.db");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT);").unwrap();
+    drop(c);
+    assert!(goose::status_in(&db, &cwd, 0).is_none(), "no messages table: not a sessions database");
+    assert!(goose::history_in(&db, &cwd, 0).is_none());
+}
+
+/// A session with messages only from before the process started isn't its conversation; one with
+/// no messages yet is idle.
+#[test]
+fn goose_matches_only_sessions_active_since_the_process_started() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-stale");
+    let db = dir.join("sessions.db");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT, working_dir TEXT, created_at TIMESTAMP, session_type TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
+           content_json TEXT, created_timestamp INTEGER);",
+    )
+    .unwrap();
+    c.execute("INSERT INTO sessions VALUES('old','',?1,'2026-01-01 00:00:00','user')", [cwd.to_string_lossy().into_owned()]).unwrap();
+    c.execute(
+        "INSERT INTO messages(session_id, role, content_json, created_timestamp) VALUES('old','assistant',?1,1767225600)",
+        [r#"[{"type":"text","text":"yesterday"}]"#],
+    )
+    .unwrap();
+    // A clean lookup with no session for this process is Idle, not a failed read.
+    let status = goose::status_in(&db, &cwd, 1_800_000_000).unwrap();
+    assert_eq!(status.session_id, None, "nothing since the process started: no session");
+    assert_eq!(status.state, Some(State::Idle));
+    assert!(goose::history_in(&db, &cwd, 1_800_000_000).unwrap().messages.is_empty());
+
+    c.execute("INSERT INTO sessions VALUES('new','',?1,'2026-11-12 00:00:01','user')", [cwd.to_string_lossy().into_owned()]).unwrap();
+    let status = goose::status_in(&db, &cwd, 1_794_441_600).unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("new"));
+    assert_eq!(status.state, Some(State::Idle), "created but nothing written yet");
+}
+
+/// A resumed session writes nothing before its first prompt: another session in the folder that
+/// was active just before the process started isn't this process's (no title, reply or Waiting
+/// borrowed from it), and the resumed one counts once it writes.
+#[test]
+fn goose_does_not_borrow_a_session_active_just_before_the_process_started() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-resume");
+    let db = dir.join("sessions.db");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT, working_dir TEXT, created_at TIMESTAMP, session_type TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
+           content_json TEXT, created_timestamp INTEGER);",
+    )
+    .unwrap();
+    let dir_s = cwd.to_string_lossy().into_owned();
+    let started = 1_794_441_600i64;
+    // A, which this process resumed, was last used days ago; B finished 30 seconds before it started.
+    c.execute("INSERT INTO sessions VALUES('a','resumed',?1,'2026-11-01 00:00:00','user')", [&dir_s]).unwrap();
+    c.execute("INSERT INTO sessions VALUES('b','other',?1,'2026-11-11 00:00:00','user')", [&dir_s]).unwrap();
+    let message = |session: &str, role: &str, text: &str, at: i64| {
+        c.execute(
+            "INSERT INTO messages(session_id, role, content_json, created_timestamp) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![session, role, serde_json::json!([{"type": "text", "text": text}]).to_string(), at],
+        )
+        .unwrap();
+    };
+    message("a", "assistant", "a's old reply", started - 3 * 86_400);
+    message("b", "assistant", "b's reply", started - 30);
+
+    let status = goose::status_in(&db, &cwd, started as u64).unwrap();
+    assert_eq!(status.session_id, None, "B was active before this process started: not its session");
+    assert_eq!(status.title, None);
+    assert_eq!(status.last_message, None);
+    assert_eq!(status.state, Some(State::Idle));
+    assert!(goose::history_in(&db, &cwd, started as u64).unwrap().messages.is_empty());
+
+    // Once the resumed session writes, it's this process's.
+    message("a", "user", "carry on", started + 5);
+    let status = goose::status_in(&db, &cwd, started as u64).unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("a"));
+    assert_eq!(status.state, Some(State::Working));
+    let chat = goose::history_in(&db, &cwd, started as u64).unwrap();
+    assert_eq!(chat.messages.last().map(|m| m.text.as_str()), Some("carry on"));
+}
+
+/// A failed turn is your turn, with the error as its last message: a provider error, the
+/// turn-limit error, and exhausted credits. Ordinary notifications stay as they are.
+#[test]
+fn goose_failed_turns_are_waiting_with_the_error() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-errors");
+    let db = dir.join("sessions.db");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
+         INSERT INTO schema_version VALUES(18);
+         CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT, working_dir TEXT, created_at TIMESTAMP, session_type TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT,
+           role TEXT, content_json TEXT, created_timestamp INTEGER, metadata_json TEXT);",
+    )
+    .unwrap();
+    c.execute("INSERT INTO sessions VALUES('s1','main',?1,'2026-11-01 00:00:00','user')", [cwd.to_string_lossy().into_owned()]).unwrap();
+    let message = |mid: &str, role: &str, content: &str, at: i64| {
+        c.execute(
+            "INSERT INTO messages(message_id, session_id, role, content_json, created_timestamp, metadata_json) \
+             VALUES(?1,'s1',?2,?3,?4,'{}')",
+            rusqlite::params![mid, role, content, at],
+        )
+        .unwrap();
+    };
+    let t = 1_791_000_000i64;
+    message("e1", "user", r#"[{"type":"text","text":"go"}]"#, t);
+
+    // A provider failure ends the turn.
+    message("e2", "assistant", r#"[{"type":"error","message":"Provider error: connection reset"}]"#, t + 1);
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.state, Some(State::Waiting));
+    assert_eq!(status.last_message.as_deref(), Some("Provider error: connection reset"));
+
+    // So does the turn limit.
+    message("e3", "user", r#"[{"type":"text","text":"again"}]"#, t + 2);
+    message("e4", "assistant", r#"[{"type":"error","message":"Maximum turns reached"}]"#, t + 3);
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.state, Some(State::Waiting));
+    assert_eq!(status.last_message.as_deref(), Some("Maximum turns reached"));
+
+    // And exhausted credits, which goose saves as a system notification.
+    message("e5", "user", r#"[{"type":"text","text":"once more"}]"#, t + 4);
+    message(
+        "e6",
+        "assistant",
+        r#"[{"type":"systemNotification","notificationType":"creditsExhausted","msg":"Out of credits for today"}]"#,
+        t + 5,
+    );
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.state, Some(State::Waiting));
+    assert_eq!(status.last_message.as_deref(), Some("Out of credits for today"));
+
+    // The errors are conversation: they show in the chat.
+    let chat = goose::history_in(&db, &cwd, 0).unwrap();
+    let agent_texts: Vec<&str> = chat.messages.iter().filter(|m| matches!(m.role, history::Role::Agent)).map(|m| m.text.as_str()).collect();
+    assert!(agent_texts.contains(&"Provider error: connection reset"), "{agent_texts:?}");
+    assert!(agent_texts.contains(&"Maximum turns reached"), "{agent_texts:?}");
+    assert!(agent_texts.contains(&"Out of credits for today"), "{agent_texts:?}");
+
+    // An ordinary notification is not a finished turn: on its own it leaves the card Working,
+    // as before, and never becomes the last message.
+    message("e7", "assistant", r#"[{"type":"systemNotification","notificationType":"inlineMessage","msg":"compacting"}]"#, t + 6);
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.state, Some(State::Working));
+    assert_eq!(status.last_message, None);
+}
+
+/// Ten older millisecond-dated sessions must not crowd out a current seconds-dated one: the
+/// clock is normalized before the pick, in both status and history.
+#[test]
+fn goose_picks_the_active_session_across_mixed_clocks() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-clocks");
+    let db = dir.join("sessions.db");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
+         INSERT INTO schema_version VALUES(18);
+         CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT, working_dir TEXT, created_at TIMESTAMP, session_type TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT,
+           role TEXT, content_json TEXT, created_timestamp INTEGER, metadata_json TEXT);",
+    )
+    .unwrap();
+    let dir_s = cwd.to_string_lossy().into_owned();
+    // Ten older sessions dated in milliseconds: raw, each dwarfs any seconds clock.
+    for i in 0..10 {
+        c.execute(
+            "INSERT INTO sessions(id, name, working_dir, created_at, session_type) VALUES(?1,'old',?2,'2026-01-01 00:00:00','user')",
+            rusqlite::params![format!("old_{i}"), dir_s],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO messages(message_id, session_id, role, content_json, created_timestamp, metadata_json) \
+             VALUES(?1,?2,'assistant',?3,1767225600000,'{}')",
+            rusqlite::params![format!("old_{i}_m"), format!("old_{i}"), r#"[{"type":"text","text":"old"}]"#],
+        )
+        .unwrap();
+    }
+    // One current session dated in seconds.
+    c.execute("INSERT INTO sessions VALUES('now','current',?1,'2026-11-12 00:00:00','user')", [&dir_s]).unwrap();
+    c.execute(
+        "INSERT INTO messages(message_id, session_id, role, content_json, created_timestamp, metadata_json) \
+         VALUES('now_u','now','user',?1,1795000000,'{}')",
+        [r#"[{"type":"text","text":"current prompt"}]"#],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO messages(message_id, session_id, role, content_json, created_timestamp, metadata_json) \
+         VALUES('now_a','now','assistant',?1,1795000001,'{}')",
+        [r#"[{"type":"text","text":"current reply"}]"#],
+    )
+    .unwrap();
+
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("now"));
+    assert_eq!(status.state, Some(State::Waiting));
+    assert_eq!(status.last_message.as_deref(), Some("current reply"));
+
+    let chat = goose::history_in(&db, &cwd, 0).unwrap();
+    assert_eq!(chat.messages.len(), 2);
+    assert_eq!(chat.messages[0].text, "current prompt");
+    assert_eq!(chat.messages[1].text, "current reply");
+}
+
+/// `CLI Session` is goose's placeholder name: the card shows the first prompt you can see
+/// instead, never a hidden message.
+#[test]
+fn goose_titles_an_unnamed_session_from_its_first_visible_prompt() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-title");
+    let db = dir.join("sessions.db");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
+         INSERT INTO schema_version VALUES(18);
+         CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT, working_dir TEXT, created_at TIMESTAMP, session_type TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT,
+           role TEXT, content_json TEXT, created_timestamp INTEGER, metadata_json TEXT);",
+    )
+    .unwrap();
+    c.execute("INSERT INTO sessions VALUES('s1','CLI Session',?1,'2026-11-01 00:00:00','user')", [cwd.to_string_lossy().into_owned()])
+        .unwrap();
+    let message = |mid: &str, role: &str, content: &str, at: i64, meta: &str| {
+        c.execute(
+            "INSERT INTO messages(message_id, session_id, role, content_json, created_timestamp, metadata_json) \
+             VALUES(?1,'s1',?2,?3,?4,?5)",
+            rusqlite::params![mid, role, content, at, meta],
+        )
+        .unwrap();
+    };
+    let t = 1_791_000_000i64;
+    message("t1", "user", r#"[{"type":"text","text":"hidden context"}]"#, t, r#"{"userVisible":false}"#);
+    message("t2", "user", r#"[{"type":"text","text":"visible prompt\nsecond line"}]"#, t + 1, "{}");
+    message("t3", "assistant", r#"[{"type":"text","text":"reply"}]"#, t + 2, "{}");
+
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.title.as_deref(), Some("visible prompt"));
+}
+
+/// On Windows goose stores the plain folder, never the canonicalized (`\\?\…`) form, so the
+/// reader matches the folder as given. (Unix keeps canonicalizing both sides.)
+#[test]
+#[cfg(windows)]
+fn goose_matches_the_plain_folder_on_windows() {
+    use crate::readers::goose;
+    let dir = temp_dir("goose-winpath");
+    let db = dir.join("sessions.db");
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    // Deliberately not canonicalized: this is the form goose writes.
+    assert!(!cwd.to_string_lossy().starts_with(r"\\?\"), "the test needs a plain path to prove anything");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
+         INSERT INTO schema_version VALUES(18);
+         CREATE TABLE sessions(id TEXT PRIMARY KEY, name TEXT, working_dir TEXT, created_at TIMESTAMP, session_type TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT,
+           role TEXT, content_json TEXT, created_timestamp INTEGER, metadata_json TEXT);",
+    )
+    .unwrap();
+    c.execute("INSERT INTO sessions VALUES('s1','main',?1,'2026-11-01 00:00:00','user')", [cwd.to_string_lossy().into_owned()]).unwrap();
+    c.execute(
+        "INSERT INTO messages(message_id, session_id, role, content_json, created_timestamp, metadata_json) \
+         VALUES('w1','s1','user',?1,1791000000,'{}')",
+        [r#"[{"type":"text","text":"hi"}]"#],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO messages(message_id, session_id, role, content_json, created_timestamp, metadata_json) \
+         VALUES('w2','s1','assistant',?1,1791000001,'{}')",
+        [r#"[{"type":"text","text":"hello"}]"#],
+    )
+    .unwrap();
+
+    let status = goose::status_in(&db, &cwd, 0).unwrap();
+    assert_eq!(status.session_id.as_deref(), Some("s1"));
+    assert_eq!(status.state, Some(State::Waiting));
+}
+
 /// A session file that can't be read is a failed read, which isn't cached as an empty one.
 #[test]
 fn an_unreadable_session_file_is_a_failed_read() {
@@ -1625,6 +2270,15 @@ fn an_unreadable_session_file_is_a_failed_read() {
     assert!(history::claude(&dir.join("missing.jsonl")).is_none());
     assert!(crate::readers::pi::history(&dir.join("missing.jsonl")).is_none());
     assert!(crate::readers::gemini::history(&dir.join("missing.jsonl")).is_none());
+    assert!(crate::readers::grok::history(&dir.join("missing.jsonl")).is_none());
+}
+
+#[test]
+fn npm_errors_say_what_went_wrong_not_where_the_log_is() {
+    let refused = "npm error code ECONNREFUSED\nnpm error FetchError: request to http://127.0.0.1:9/-/ping failed, reason: connect ECONNREFUSED 127.0.0.1:9\nnpm error     at x\nnpm error A complete log of this run can be found in: /x.log\n";
+    assert_eq!(crate::harness::npm_reason(refused), "connect ECONNREFUSED 127.0.0.1:9");
+    assert_eq!(crate::harness::npm_reason("npm error code E404\nnpm error 404 Not Found\nnpm error A complete log\n"), "E404");
+    assert_eq!(crate::harness::npm_reason(""), "no details");
 }
 
 /// Copilot's event envelope, as its shipped `session-events.schema.json` pins it.

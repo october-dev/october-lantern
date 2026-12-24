@@ -1,5 +1,5 @@
-//! Session readers for OpenCode, Pi (and the October harness, a Pi fork), Gemini CLI, Muse
-//! and GitHub Copilot CLI. Like the Claude Code and Codex readers, these only read the agents'
+//! Session readers for OpenCode, Pi (and the October harness, a Pi fork), Gemini CLI, Goose, Grok,
+//! Muse and GitHub Copilot CLI. Like the Claude Code and Codex readers, these only read the agents'
 //! own files.
 //!
 //! Muse and Copilot hold their session's marker open, so a running process is matched to its
@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
-use crate::history::{Chat, Role, describe_tool, keep_recent, line_id, push};
+use crate::history::{Chat, LAST_MESSAGES, Role, describe_tool, keep_recent, line_id, push};
 use crate::model::{SessionStatus, State, epoch_ms, truncate};
 use crate::transcripts::{MESSAGE_CHARS, TAIL_BYTES, home, lines, read_range, tail_lines};
 
@@ -200,9 +200,6 @@ pub mod opencode {
         let chat = Chat { messages: keep_recent(out), whole: total <= LAST_MESSAGES };
         Some(crate::history::History::of(&format!("opencode:{session}"), chat))
     }
-
-    /// How many of a session's newest messages `history` reads.
-    const LAST_MESSAGES: usize = 80;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -461,6 +458,637 @@ pub mod gemini {
                 _ => {}
             }
         }
+        Some(Chat { messages: keep_recent(out), whole })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Goose (Block): one SQLite database for every session, `sessions.db` under
+// `~/.local/share/goose/sessions/` (`%APPDATA%\Block\goose\data\sessions\` on Windows).
+// Goose migrates its schema on open (version 18 at goose 1.59.0). This reader goes by the tables
+// and columns it finds, not the version number: the core ones are required, and the queries
+// adapt to the ones later versions added.
+
+pub mod goose {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// `created_timestamp` is seconds, except in databases that wrote milliseconds; goose itself
+    /// tells them apart with this threshold.
+    const MS_THRESHOLD: i64 = 10_000_000_000;
+
+    fn db() -> PathBuf {
+        // Goose's own override: an absolute root whose `data` holds the sessions.
+        if let Some(root) = std::env::var_os("GOOSE_PATH_ROOT").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return root.join("data").join("sessions").join("sessions.db");
+        }
+        #[cfg(windows)]
+        {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home().join("AppData/Roaming"))
+                .join("Block/goose/data/sessions/sessions.db")
+        }
+        #[cfg(not(windows))]
+        {
+            home().join(".local/share/goose/sessions/sessions.db")
+        }
+    }
+
+    /// Changes whenever Goose writes (it uses write-ahead logging).
+    pub fn stamp() -> Option<(u64, u64)> {
+        let db = db();
+        let wal = db.with_file_name("sessions.db-wal");
+        Some((mtime_ms(&db)?, mtime_ms(&wal).unwrap_or(0)))
+    }
+
+    fn sql_str(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+
+    /// `None` when the query failed (busy, timed out, too large, not a database): not the same as
+    /// no rows. No database at all is no rows.
+    fn query_in(db: &Path, sql: &str) -> Option<Vec<Value>> {
+        if !db.exists() {
+            return Some(Vec::new());
+        }
+        crate::sqlite::query(db, sql).ok()
+    }
+
+    /// Which of the drifting columns this database has. The core columns (there since the first
+    /// SQLite sessions) are required; the rest adapt the queries to the version on disk.
+    struct Layout {
+        /// `sessions.name` (v4+; before that the title lived in `description`).
+        name: bool,
+        description: bool,
+        /// `sessions.session_type` (v5+): only `user` sessions are the CLI's own.
+        session_type: bool,
+        /// `sessions.archived_at` (v12+): archived sessions are done with.
+        archived: bool,
+        /// `sessions.parent_session_id` (v15+): a subagent's session isn't its parent's.
+        parent: bool,
+        /// `messages.message_id` (v7+): the stable entry id.
+        message_id: bool,
+        /// `messages.metadata_json` (v3+): marks messages goose itself hides.
+        metadata: bool,
+        /// `sessions.created_at`: dates a session with no messages yet.
+        created: bool,
+    }
+
+    fn columns(db: &Path, table: &str) -> Option<HashSet<String>> {
+        Some(
+            query_in(db, &format!("SELECT name FROM pragma_table_info('{table}')"))?
+                .into_iter()
+                .filter_map(|r| r["name"].as_str().map(String::from))
+                .collect(),
+        )
+    }
+
+    /// The layout of `db`, or `None` when it can't be read or lacks the core tables and columns.
+    fn layout(db: &Path) -> Option<Layout> {
+        if !db.exists() {
+            return None;
+        }
+        let tables: HashSet<String> = query_in(db, "SELECT name FROM sqlite_master WHERE type = 'table'")?
+            .into_iter()
+            .filter_map(|r| r["name"].as_str().map(String::from))
+            .collect();
+        if !(tables.contains("sessions") && tables.contains("messages")) {
+            return None;
+        }
+        let sessions = columns(db, "sessions")?;
+        let messages = columns(db, "messages")?;
+        if !(sessions.contains("id") && sessions.contains("working_dir")) {
+            return None;
+        }
+        if !(messages.contains("session_id")
+            && messages.contains("role")
+            && messages.contains("content_json")
+            && messages.contains("created_timestamp"))
+        {
+            return None;
+        }
+        Some(Layout {
+            name: sessions.contains("name"),
+            description: sessions.contains("description"),
+            session_type: sessions.contains("session_type"),
+            archived: sessions.contains("archived_at"),
+            parent: sessions.contains("parent_session_id"),
+            message_id: messages.contains("message_id"),
+            metadata: messages.contains("metadata_json"),
+            created: sessions.contains("created_at"),
+        })
+    }
+
+    /// A `created_timestamp` in epoch seconds, whether goose wrote seconds or milliseconds.
+    fn normalized(ts: i64) -> u64 {
+        u64::try_from(if ts > MS_THRESHOLD { ts / 1000 } else { ts }).unwrap_or(0)
+    }
+
+    /// The folder to match `sessions.working_dir` against. Goose stores its process's folder
+    /// unchanged, which on Windows is never the canonicalized (`\\?\…`) form, so only Unix
+    /// canonicalizes the query side.
+    fn session_dir(cwd: &Path) -> String {
+        #[cfg(windows)]
+        let dir = cwd.to_path_buf();
+        #[cfg(not(windows))]
+        let dir = resolved(cwd);
+        dir.to_string_lossy().into_owned()
+    }
+
+    /// The session there with the most recent activity, among those created or active since
+    /// `since_secs`. `None` when the database couldn't be read.
+    fn session_since(db: &Path, layout: &Layout, cwd: &Path, since_secs: u64) -> Option<Option<(String, String)>> {
+        let dir = session_dir(cwd);
+        let name_col = if layout.name {
+            "s.name"
+        } else if layout.description {
+            "s.description"
+        } else {
+            "''"
+        };
+        let created_col = if layout.created { "s.created_at" } else { "NULL" };
+        let mut filters = String::new();
+        if layout.session_type {
+            filters.push_str(" AND s.session_type = 'user'");
+        }
+        if layout.archived {
+            filters.push_str(" AND s.archived_at IS NULL");
+        }
+        if layout.parent {
+            filters.push_str(" AND s.parent_session_id IS NULL");
+        }
+        // Effective activity: the newest message's clock normalized to seconds (goose itself
+        // tells seconds from milliseconds with this same threshold), or the session's creation
+        // when it has no messages yet. Filtered and ordered in SQL, so a folder of older
+        // millisecond-dated sessions can't crowd out a current seconds-dated one before Rust
+        // ever sees it.
+        let rows = query_in(
+            db,
+            &format!(
+                "SELECT s.id AS id, {name_col} AS name, \
+                 MAX(COALESCE(MAX(CASE WHEN m.created_timestamp > {MS_THRESHOLD} THEN m.created_timestamp / 1000 \
+                                       ELSE m.created_timestamp END), 0), \
+                     COALESCE(unixepoch({created_col}), 0)) AS active \
+                 FROM sessions s LEFT JOIN messages m ON m.session_id = s.id \
+                 WHERE s.working_dir = {} {filters} GROUP BY s.id HAVING active >= {since_secs} \
+                 ORDER BY active DESC, s.rowid DESC LIMIT 1",
+                sql_str(&dir)
+            ),
+        )?;
+        // A process with no session activity since it started hasn't begun one yet (or continued an
+        // old one without writing): don't show a stale session. `started_secs == 0` means "any".
+        Some(rows.first().and_then(|p| Some((p["id"].as_str()?.to_string(), p["name"].as_str().unwrap_or("").to_string()))))
+    }
+
+    /// The readable blocks of a message's `content_json` (a JSON array of `{type, …}` blocks):
+    /// text, a failed turn's `error.message` (provider failures, the turn limit), and the
+    /// out-of-credits notification's `msg`. Other notifications (progress and the like) are not
+    /// conversation.
+    fn texts(content_json: &str) -> Vec<String> {
+        let Ok(content) = serde_json::from_str::<Value>(content_json) else { return Vec::new() };
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| match b["type"].as_str() {
+                Some("text") => b["text"].as_str().map(String::from),
+                Some("error") => b["message"].as_str().map(String::from),
+                Some("systemNotification") if b["notificationType"] == "creditsExhausted" => b["msg"].as_str().map(String::from),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the message holds a tool call: the turn is still going (or the call is waiting).
+    fn has_tool_request(content_json: &str) -> bool {
+        let Ok(content) = serde_json::from_str::<Value>(content_json) else { return false };
+        content.as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "toolRequest"))
+    }
+
+    /// Whether the message ends its turn in failure: an `error` block or the out-of-credits
+    /// notification. A failed turn is your turn, with the error as its last message.
+    fn has_terminal_error(content_json: &str) -> bool {
+        let Ok(content) = serde_json::from_str::<Value>(content_json) else { return false };
+        content.as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b["type"] == "error" || (b["type"] == "systemNotification" && b["notificationType"] == "creditsExhausted"))
+        })
+    }
+
+    /// The first prompt you can see: `CLI Session` is goose's placeholder name, and an empty or
+    /// hidden message isn't a title.
+    fn first_user_text(db: &Path, session: &str, metadata: bool) -> Option<String> {
+        let meta_col = if metadata { "metadata_json" } else { "NULL" };
+        let rows = query_in(
+            db,
+            &format!(
+                "SELECT content_json, {meta_col} AS meta FROM messages WHERE session_id = {} AND role = 'user' ORDER BY id LIMIT 5",
+                sql_str(session)
+            ),
+        )?;
+        rows.iter()
+            .filter(|r| {
+                r["meta"]
+                    .as_str()
+                    .and_then(|m| serde_json::from_str::<Value>(m).ok())
+                    .and_then(|v| v.get("userVisible").and_then(Value::as_bool))
+                    != Some(false)
+            })
+            .filter_map(|r| r["content_json"].as_str())
+            .flat_map(texts)
+            .find(|t| !t.trim().is_empty())
+            .map(|t| truncate(t.lines().next().unwrap_or(&t), 80))
+    }
+
+    /// `status`, against the database at `db` (where a test puts its fixture). `None` when the
+    /// database couldn't be read; an Idle status with no session when the lookup worked but this
+    /// process has no session yet. Like `history`, only a session created or written since the
+    /// process started counts: a resumed one writes nothing until its first prompt, and another
+    /// session active just before the start isn't this process's.
+    pub(crate) fn status_in(db: &Path, cwd: &Path, started_secs: u64) -> Option<SessionStatus> {
+        let layout = layout(db)?;
+        let Some((session, title)) = session_since(db, &layout, cwd, started_secs)? else {
+            return Some(SessionStatus { state: Some(State::Idle), ..Default::default() });
+        };
+        let mut status = SessionStatus { session_id: Some(session.clone()), ..Default::default() };
+        status.title =
+            if title.trim().is_empty() || title == "CLI Session" { first_user_text(db, &session, layout.metadata) } else { Some(title) };
+
+        // The newest few, so the newest by the clock wins even where seconds and milliseconds mix.
+        let rows = query_in(
+            db,
+            &format!(
+                "SELECT id, role, content_json, created_timestamp FROM messages WHERE session_id = {} ORDER BY id DESC LIMIT 8",
+                sql_str(&session)
+            ),
+        )?;
+        let last =
+            rows.iter().max_by_key(|r| (r["created_timestamp"].as_i64().map(normalized).unwrap_or(0), r["id"].as_i64().unwrap_or(0)));
+        let Some(last) = last else {
+            status.state = Some(State::Idle);
+            return Some(status);
+        };
+        status.since = last["created_timestamp"].as_i64().map(|t| normalized(t).saturating_mul(1000));
+        let content = last["content_json"].as_str().unwrap_or("");
+        // An assistant message with a tool call is mid-turn; one with only text is its reply.
+        // A failed turn ends the same way, with the error as its last message.
+        let done = last["role"] == "assistant" && (has_terminal_error(content) || !has_tool_request(content));
+        status.state = Some(if done { State::Waiting } else { State::Working });
+        if done {
+            status.last_message = Some(truncate(&texts(content).join("\n"), MESSAGE_CHARS)).filter(|t| !t.is_empty());
+            if status.last_message.is_none() {
+                status.state = Some(State::Working);
+            }
+        }
+        Some(status)
+    }
+
+    pub fn status(cwd: &Path, started_secs: u64) -> Option<SessionStatus> {
+        status_in(&db(), cwd, started_secs)
+    }
+
+    /// The session's newest messages; each block keeps its message's id, so a tool call filled in
+    /// later is the same entry updated.
+    ///
+    /// Only a session this process created or wrote since it started (`started_secs`, the same
+    /// boundary as `status`): a recent session of an earlier process in the same folder isn't its
+    /// conversation. A session it resumed shows once it writes to it.
+    /// `None` when the database couldn't be read; a default (no session) when this process has
+    /// none yet.
+    pub fn history(cwd: &Path, started_secs: u64) -> Option<crate::history::History> {
+        history_in(&db(), cwd, started_secs)
+    }
+
+    pub(crate) fn history_in(db: &Path, cwd: &Path, started_secs: u64) -> Option<crate::history::History> {
+        let layout = layout(db)?;
+        let Some((session, _)) = session_since(db, &layout, cwd, started_secs)? else { return Some(Default::default()) };
+        let s = sql_str(&session);
+        let id_col = if layout.message_id { "message_id" } else { "NULL AS message_id" };
+        let meta_col = if layout.metadata { "metadata_json" } else { "NULL AS metadata_json" };
+        // One statement, so one snapshot: the session's message count (its coverage) and the
+        // window come from the same moment, and a message written meanwhile is in both or in
+        // neither. In insertion order, which is the conversation's order whatever the clock wrote.
+        let rows = query_in(
+            db,
+            &format!(
+                "WITH recent AS (SELECT id, {id_col}, role, content_json, created_timestamp, {meta_col} FROM messages WHERE session_id = {s} ORDER BY id DESC LIMIT {LAST_MESSAGES}) \
+                 SELECT (SELECT COUNT(*) FROM messages WHERE session_id = {s}) AS total, \
+                 m.id AS rowid, m.message_id AS mid, m.role AS role, m.content_json AS content, \
+                 m.created_timestamp AS at, m.metadata_json AS meta FROM recent m ORDER BY m.id"
+            ),
+        )?;
+        // No rows: no messages at all (each recent message gives at least one row).
+        let total = rows.first().and_then(|r| r["total"].as_u64()).unwrap_or(0) as usize;
+        let mut out = Vec::new();
+        for r in &rows {
+            // Goose itself hides these from the conversation (compaction notes, hidden prompts).
+            if let Some(meta) = r["meta"].as_str().and_then(|m| serde_json::from_str::<Value>(m).ok())
+                && meta["userVisible"].as_bool() == Some(false)
+            {
+                continue;
+            }
+            let id = |i: usize| r["mid"].as_str().map(|m| format!("{m}.{i}")).or_else(|| r["rowid"].as_i64().map(|id| format!("{id}.{i}")));
+            let at = r["at"].as_i64().map(|t| normalized(t).saturating_mul(1000)).filter(|t| *t > 0).map(crate::model::iso);
+            let at = at.as_deref();
+            let content: Value = r["content"].as_str().and_then(|c| serde_json::from_str(c).ok()).unwrap_or(Value::Null);
+            let empty = Vec::new();
+            let blocks = content.as_array().unwrap_or(&empty);
+            for (i, b) in blocks.iter().enumerate() {
+                match (r["role"].as_str(), b["type"].as_str()) {
+                    (Some("user"), Some("text")) => push(&mut out, Role::User, b["text"].as_str().unwrap_or(""), at, id(i)),
+                    (Some("assistant"), Some("text")) => push(&mut out, Role::Agent, b["text"].as_str().unwrap_or(""), at, id(i)),
+                    (Some("assistant"), Some("error")) => push(&mut out, Role::Agent, b["message"].as_str().unwrap_or(""), at, id(i)),
+                    (Some("assistant"), Some("systemNotification")) if b["notificationType"] == "creditsExhausted" => {
+                        push(&mut out, Role::Agent, b["msg"].as_str().unwrap_or(""), at, id(i))
+                    }
+                    (Some("assistant"), Some("toolRequest")) => {
+                        let call = &b["toolCall"]["value"];
+                        let name = call["name"].as_str().unwrap_or("tool");
+                        push(&mut out, Role::Tool, &describe_tool(name, &call["arguments"]), at, id(i));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let chat = Chat { messages: keep_recent(out), whole: total <= LAST_MESSAGES };
+        Some(crate::history::History::of(&format!("goose:{session}"), chat))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grok Build: one directory per session,
+// `$GROK_HOME/sessions/<percent-encoded cwd>/<sessionId>/` (default `~/.grok/sessions`).
+// `updates.jsonl` is the authoritative transcript, an ACP `session/update` stream (a turn's
+// prompt, the reply's chunks, its tool calls, then `turn_completed` on `_x.ai/session/update`);
+// `summary.json` names the session under `info` (`id`, `cwd`), which is the match. Shapes are
+// checked against grok-build's source (xai-org/grok-build) and real sessions.
+
+pub mod grok {
+    use super::*;
+
+    fn root() -> PathBuf {
+        std::env::var_os("GROK_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".grok")).join("sessions")
+    }
+
+    /// The working directory as Grok names its session folder: `urlencoding::encode(cwd)`
+    /// (`/` → `%2F`, `:` → `%3A`); letters, digits and `-_.~` stay as they are. (A cwd whose
+    /// encoding exceeds 255 bytes gets a hash-named folder instead; those sessions match
+    /// through the full scan in `session_file_in`.)
+    pub(crate) fn encode(cwd: &str) -> String {
+        let mut out = String::with_capacity(cwd.len());
+        for b in cwd.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    /// The session's `summary.json`.
+    fn summary(session: &Path) -> Option<Value> {
+        let bytes = fs::read(session.join("summary.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// The `info.cwd` the session claims (the source of truth for the match).
+    fn summary_cwd(summary: &Value) -> Option<&str> {
+        summary.get("info")?.get("cwd")?.as_str()
+    }
+
+    /// Whether Grok hides the session from its own listings: an explicit `hidden`, else any
+    /// `subagent…` kind (a helper's child session, stored in the same folder with its own
+    /// `updates.jsonl`). Mirrors Grok's `Summary::is_hidden` exactly; headless sessions stay
+    /// listable there, and here.
+    fn is_hidden(summary: &Value) -> bool {
+        if let Some(hidden) = summary.get("hidden").and_then(Value::as_bool) {
+            return hidden;
+        }
+        summary.get("session_kind").and_then(Value::as_str).is_some_and(|k| k.starts_with("subagent"))
+    }
+
+    /// The summary's `info.cwd` against the agent's cwd, raw and resolved (a cwd seen through a
+    /// symlink), so Windows paths match too.
+    fn matches_folder(recorded: &str, cwd: &Path) -> bool {
+        crate::transcripts::same_folder(recorded, cwd) || crate::transcripts::same_folder(recorded, &resolved(cwd))
+    }
+
+    pub fn session_file(cwd: &Path, started_secs: u64) -> Option<PathBuf> {
+        session_file_in(&root(), cwd, started_secs)
+    }
+
+    /// The newest session on `cwd` the agent could have written: the encoded folder first (Grok
+    /// names it `urlencoding::encode(cwd)`), every folder only when that has no match (a cwd
+    /// Grok saw before a symlink changed, or a long cwd's hash-named folder). The session's own
+    /// `info.cwd` decides; hidden (subagent) sessions never match.
+    pub(crate) fn session_file_in(sessions: &Path, cwd: &Path, started_secs: u64) -> Option<PathBuf> {
+        let started_ms = started_secs.saturating_sub(60) * 1000;
+        let hunt = |dir: &Path| -> Option<(u64, PathBuf)> {
+            fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .filter_map(|session| {
+                    let log = session.join("updates.jsonl");
+                    let m = mtime_ms(&log)?;
+                    if m < started_ms {
+                        return None;
+                    }
+                    let s = summary(&session)?;
+                    if is_hidden(&s) {
+                        return None;
+                    }
+                    matches_folder(summary_cwd(&s)?, cwd).then_some((m, log))
+                })
+                .max_by_key(|(m, _)| *m)
+        };
+        if let Some((_, log)) = hunt(&sessions.join(encode(&resolved(cwd).to_string_lossy()))) {
+            return Some(log);
+        }
+        fs::read_dir(sessions)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .filter_map(|dir| hunt(&dir))
+            .max_by_key(|(m, _)| *m)
+            .map(|(_, log)| log)
+    }
+
+    /// `params.update` of a session-update line: `session/update`, or Grok's own `_x.ai`
+    /// extension updates (`task_completed`, `plan`, …).
+    fn update(e: &Value) -> Option<&Value> {
+        if !matches!(e["method"].as_str(), Some("session/update" | "_x.ai/session/update")) {
+            return None;
+        }
+        let u = &e["params"]["update"];
+        u.is_object().then_some(u)
+    }
+
+    /// When the line happened, in epoch ms: the agent's own clock first, else the line's own
+    /// seconds.
+    fn at_ms(e: &Value) -> Option<u64> {
+        e["params"]["update"]["_meta"]["agentTimestampMs"]
+            .as_u64()
+            .or_else(|| e["params"]["_meta"]["agentTimestampMs"].as_u64())
+            .or_else(|| e["timestamp"].as_u64().map(|s| s.saturating_mul(1000)))
+    }
+
+    /// Text of a message chunk: usually one `{"type": "text", "text": …}` block.
+    fn chunk_text(update: &Value) -> String {
+        let content = &update["content"];
+        if let Some(blocks) = content.as_array() {
+            blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
+        } else if content["type"] == "text" {
+            content["text"].as_str().unwrap_or_default().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// A real prompt: the user's own words. Background-task completions arrive as
+    /// `user_message_chunk` too, marked `hideFromScrollback`, for the model only.
+    fn is_real_prompt(e: &Value) -> bool {
+        let Some(u) = update(e) else { return false };
+        if u["sessionUpdate"] != "user_message_chunk" || u["_meta"]["hideFromScrollback"].as_bool() == Some(true) {
+            return false;
+        }
+        !chunk_text(u).trim().is_empty()
+    }
+
+    pub fn parse(path: &Path, mtime: u64) -> SessionStatus {
+        let mut status = SessionStatus { since: Some(mtime), ..Default::default() };
+        if let Some(head) = read_range(path, false, 128 * 1024) {
+            for e in lines(&head) {
+                if status.session_id.is_none()
+                    && let Some(id) = e["params"]["sessionId"].as_str()
+                {
+                    status.session_id = Some(id.to_string());
+                }
+                if status.title.is_none()
+                    && is_real_prompt(&e)
+                    && let Some(u) = update(&e)
+                {
+                    status.title = Some(truncate(chunk_text(u).lines().next().unwrap_or(""), 80));
+                }
+                if status.session_id.is_some() && status.title.is_some() {
+                    break;
+                }
+            }
+        }
+        // The session id is its directory's name.
+        if status.session_id.is_none() {
+            status.session_id = path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()).map(String::from);
+        }
+        let Some(tail) = read_range(path, true, TAIL_BYTES) else { return status };
+        // A turn ends with `turn_completed`; anything after it is the next turn starting. Every
+        // turn — a real prompt or a hidden reminder, which always starts one — sets Working;
+        // the model's thoughts count too, since a turn usually thinks before it writes. The last
+        // message is the turn's final agent text: a new message starts at every update that
+        // isn't another reply chunk (a tool call, a thought, the next prompt), as in `history`,
+        // and `turn_completed` keeps the turn's text. The reset is lazy — trailing bookkeeping
+        // after the final text (a hook run, a tool update) must not wipe it. `turn_completed`
+        // carries no text on normal turns — only errors fill `agent_result`.
+        // Cancel-rewind can take back a prompt before Grok's first activity. Its user chunk
+        // may already be on disk, but Grok records neither turn_completed nor rewind_marker
+        // for that cancellation. This transcript then reads Working until a later turn ends.
+        let mut state: Option<State> = None;
+        let mut reply = String::new();
+        let mut last = String::new();
+        let mut fresh = true;
+        for e in lines(&tail) {
+            let Some(u) = update(&e) else { continue };
+            let su = u["sessionUpdate"].as_str();
+            // A hidden reminder is invisible to the reply (as in `history`): no new agent text.
+            let hidden = su == Some("user_message_chunk") && u["_meta"]["hideFromScrollback"].as_bool() == Some(true);
+            if su == Some("turn_completed") {
+                last = std::mem::take(&mut reply);
+                if let Some(result) = u["agent_result"].as_str().filter(|r| !r.trim().is_empty()) {
+                    last = result.to_string();
+                }
+                fresh = true;
+            } else if su == Some("agent_message_chunk") {
+                let t = chunk_text(u);
+                if fresh {
+                    reply = t;
+                    fresh = false;
+                } else {
+                    reply.push_str(&t);
+                }
+            } else if !hidden {
+                fresh = true;
+            }
+            let next = match su {
+                Some("user_message_chunk") => Some(State::Working),
+                Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call") => Some(State::Working),
+                Some("turn_completed") => Some(State::Waiting),
+                _ => None,
+            };
+            if let Some(s) = next {
+                state = Some(s);
+                status.since = at_ms(&e).or(status.since);
+            }
+        }
+        status.state = Some(state.unwrap_or(State::Idle));
+        if status.state == Some(State::Waiting) {
+            status.last_message = Some(truncate(&last, MESSAGE_CHARS)).filter(|t| !t.is_empty());
+        }
+        status
+    }
+
+    pub fn history(path: &Path) -> Option<Chat> {
+        let (entries, whole) = tail_lines(path, crate::history::TAIL_BYTES)?;
+        let mut out = Vec::new();
+        // One reply streams as many `agent_message_chunk` lines; they read as one message.
+        let mut agent: Option<(String, Option<String>, Option<String>)> = None;
+        let flush = |out: &mut Vec<crate::history::ChatMessage>, agent: &mut Option<(String, Option<String>, Option<String>)>| {
+            if let Some((text, at, id)) = agent.take() {
+                push(out, Role::Agent, &text, at.as_deref(), id);
+            }
+        };
+        for (offset, e) in entries {
+            let Some(u) = update(&e) else { continue };
+            if u["sessionUpdate"] != "agent_message_chunk" {
+                flush(&mut out, &mut agent);
+            }
+            let at = at_ms(&e).map(crate::model::iso);
+            let at = at.as_deref();
+            match u["sessionUpdate"].as_str() {
+                Some("user_message_chunk") => {
+                    if u["_meta"]["hideFromScrollback"].as_bool() == Some(true) {
+                        continue;
+                    }
+                    push(&mut out, Role::User, &chunk_text(u), at, line_id(offset, 0));
+                }
+                Some("agent_message_chunk") => {
+                    let t = chunk_text(u);
+                    if t.trim().is_empty() {
+                        continue;
+                    }
+                    match agent.as_mut() {
+                        Some(a) => a.0.push_str(&t),
+                        None => agent = Some((t, at.map(String::from), line_id(offset, 0))),
+                    }
+                }
+                Some("tool_call") => {
+                    let name = u["title"].as_str().unwrap_or("tool");
+                    let input = u.get("rawInput").unwrap_or(&Value::Null);
+                    push(&mut out, Role::Tool, &describe_tool(name, input), at, line_id(offset, 0));
+                }
+                Some("turn_completed") => {
+                    if let Some(result) = u["agent_result"].as_str() {
+                        push(&mut out, Role::Agent, result, at, line_id(offset, "result"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush(&mut out, &mut agent);
         Some(Chat { messages: keep_recent(out), whole })
     }
 }

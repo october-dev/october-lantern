@@ -12,6 +12,10 @@ use crate::transcripts::tail_lines;
 /// How far back to read. Long sessions are tens of MB; the recent part is what matters here.
 pub(crate) const TAIL_BYTES: u64 = 3 * 1024 * 1024;
 pub(crate) const MAX_MESSAGES: usize = 120;
+/// How many of a session's newest messages the database readers (OpenCode, Goose) read for the
+/// chat, which shows recent messages only. 80 is Harsh's decision on PR #38 (2026-11-15);
+/// loading older messages can come later if people miss them.
+pub(crate) const LAST_MESSAGES: usize = 80;
 pub(crate) const MESSAGE_CHARS: usize = 8000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,11 +126,13 @@ pub(crate) fn describe_tool(name: &str, input: &Value) -> String {
         v => v.clone(),
     };
     let detail =
-        ["description", "command", "cmd", "file_path", "path", "pattern", "url", "query", "prompt"].iter().find_map(|k| match &input[*k] {
-            Value::String(s) => Some(s.clone()),
-            Value::Array(a) => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
-            _ => None,
-        });
+        ["description", "command", "cmd", "file_path", "path", "target_file", "target_directory", "pattern", "url", "query", "prompt"]
+            .iter()
+            .find_map(|k| match &input[*k] {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(a) => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+                _ => None,
+            });
     match detail {
         Some(d) => format!("{name} · {}", truncate(d.lines().next().unwrap_or(&d), 120)),
         None => name.to_string(),

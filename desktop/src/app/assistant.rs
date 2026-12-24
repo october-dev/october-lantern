@@ -702,7 +702,8 @@ impl Lantern {
     }
 
     /// Stop (Swift `Assistant.stop`): Lantern's answer ends where it is; a working agent gets
-    /// Escape, as in its terminal, and stays open for what you say next. Copilot has no
+    /// Escape, as in its terminal, and stays open for what you say next. Never a Grok or Goose:
+    /// Escape doesn't stop them, so they get no Stop and no "Stopped" claim. Copilot has no
     /// reliable interrupt through Lantern (one Escape only clears its input), so Stop sends
     /// nothing there: it says so and brings the terminal forward instead of claiming it stopped.
     pub(super) fn stop_assistant(&mut self) {
@@ -715,7 +716,7 @@ impl Lantern {
             }
             return;
         }
-        let Some(agent) = self.model.assistant_agent().filter(|a| a.state == AgentState::Working) else {
+        let Some(agent) = self.model.assistant_agent().filter(|a| a.state == AgentState::Working && a.stoppable()) else {
             return;
         };
         if agent.kind.as_str() == AgentKind::COPILOT {
@@ -1367,6 +1368,18 @@ mod tests {
         let focuses = lantern.pending.values().filter(|p| matches!(p, Pending::Focus { agent_id } if agent_id == "copilot:9:9")).count();
         assert_eq!(focuses, 1, "its terminal comes forward");
         assert_eq!(lantern.model.toast.as_ref().map(|t| t.text.as_str()), Some("Stop @copilot-1 in its terminal with Ctrl-C"));
+    }
+
+    #[test]
+    fn stop_sends_no_escape_to_a_working_grok_or_goose() {
+        for kind in ["grok", "goose"] {
+            let mut lantern = lantern(&["claude"]);
+            with_running_task(&mut lantern);
+            lantern.model.agents.iter_mut().find(|a| a.id == "claude:9:9").unwrap().kind = AgentKind::new(kind);
+            lantern.stop_assistant();
+            assert!(lantern.pending.values().all(|p| !matches!(p, Pending::Stop { .. })), "no Escape for {kind}");
+            assert!(lantern.model.toast.is_none(), "no Stopped toast for {kind}");
+        }
     }
 
     #[test]

@@ -34,6 +34,13 @@
 
 ## Less checking. More getting things done.
 
+<p align="center">
+  <img src="docs/images/pill.png" alt="Lantern pill" width="83" />
+  <img src="docs/images/panel.png" alt="Lantern panel" width="320" />
+  <img src="docs/images/question-card.png" alt="Question card" width="320" />
+  <img src="docs/images/ask-lantern.png" alt="Ask Lantern" width="320" />
+</p>
+
 Claude is working in one window. Codex is waiting in another. October finished ten minutes ago.
 
 Lantern brings your coding agents together in one quiet place. Keep your favorite agents and terminals, and start them as you do today. Lantern finds supported sessions automatically.
@@ -73,8 +80,8 @@ On Mac, **Control + Option + Space** opens replies and **Control + Option + P** 
 
 | Agents | What you can see |
 |---|---|
-| **Claude Code, Codex, [October Harness](https://harness.october.dev), OpenCode, Pi, Gemini CLI, Muse (Meta), GitHub Copilot CLI** | Working / your-turn status, the last message, and conversation history. |
-| **Grok, Cursor Agent, Qwen Code, Goose, Aider, Amp, Kimi, Droid, Crush, Auggie** | Running sessions; reply and navigation support depend on the terminal. |
+| **Claude Code, Codex, [October Harness](https://harness.october.dev), OpenCode, Pi, Gemini CLI, Goose, Grok, Muse (Meta), GitHub Copilot CLI** | Working / your-turn status, the last message, and conversation history. |
+| **Cursor Agent, Qwen Code, Aider, Amp, Kimi, Droid, Crush, Auggie** | Running sessions; reply and navigation support depend on the terminal. |
 
 Optional hooks add completion updates for Codex and permission requests for Claude Code. When Lantern can't confidently match a conversation to a session, it says so.
 
