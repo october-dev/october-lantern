@@ -123,6 +123,46 @@ October.Lantern`) and confirm that `winget list October.Lantern` matches the ins
 `winget upgrade --all` leaves Lantern out. The local-manifest test above can't check source
 tracking.
 
+## Linux .deb package (after the Linux bundle is published)
+
+`scripts/package-deb.sh` repacks a Linux release tarball (`October-Lantern-linux-<arch>.tar.gz`,
+built by `scripts/package-linux.sh` or downloaded from
+[harshsaver/october-lantern-releases](https://github.com/harshsaver/october-lantern-releases))
+into a Debian/Ubuntu `.deb` (`october-lantern_<version>_<deb-arch>.deb` plus `.sha256`) without
+rebuilding from source. The desktop entry template lives at
+`linux/deb/dev.october.lantern.desktop`.
+
+```sh
+scripts/package-deb.sh --tarball build/October-Lantern-linux-x86_64.tar.gz --version 0.6.22
+```
+
+**In-app updater and uninstall note.** Lantern's built-in updater currently writes new releases
+into `~/.local/share/october-lantern/releases/<version>/` and rewrites
+`~/.local/share/applications/dev.october.lantern.desktop`, which shadows the package-managed
+`/usr/share/applications/dev.october.lantern.desktop` without touching `/usr/lib/october-lantern/`.
+Settings → Uninstall also tries to trash the running app directory, which is root-owned in a `.deb`
+install. Until a package-managed switch disables in-app updates and uninstall (tracked on #19),
+`.deb` users should update and remove Lantern through `apt`/`dpkg`.
+
+### Layout and metadata
+
+| Field / Path | Value |
+|---|---|
+| Bundle directory | `/usr/lib/october-lantern/` (keeps `lantern-engine`, `october-bus`, icon, licenses, and GNOME extension beside `october-lantern`) |
+| Launcher symlink | `/usr/bin/october-lantern` → `../lib/october-lantern/october-lantern` |
+| Desktop entry & icon | `/usr/share/applications/dev.october.lantern.desktop`, `/usr/share/pixmaps/dev.october.lantern.png` |
+| `Depends` | `libc6` (minimum version detected from the tarball's ELF binaries), `libgcc-s1`, `libgl1`, `libwayland-client0`, `libx11-6`, `libxcursor1`, `libxi6`, `libxkbcommon-x11-0`, `libxrandr2`, `tmux` (session launching), `xdg-utils` (`xdg-open` for browser sign-in and links) |
+
+### Validate on a clean Debian/Ubuntu container
+
+```sh
+lintian --display-info build/october-lantern_<version>_amd64.deb
+sudo apt-get install -y ./build/october-lantern_<version>_amd64.deb
+desktop-file-validate /usr/share/applications/dev.october.lantern.desktop
+/usr/bin/october-lantern --check-sidecar
+sudo apt-get purge -y october-lantern
+```
+
 ## Windows code signing (Azure Artifact Signing)
 
 Unsigned builds make Windows show "Windows protected your PC", so `publish-desktop.sh` refuses
