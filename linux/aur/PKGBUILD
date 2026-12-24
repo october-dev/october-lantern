@@ -16,6 +16,7 @@ depends=(
   'libxkbcommon-x11'
   'libxrandr'
   'tmux'
+  'xdg-utils'
 )
 provides=('october-lantern')
 conflicts=('october-lantern')

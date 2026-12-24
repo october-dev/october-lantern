@@ -149,7 +149,7 @@ through their AUR helper rather than the in-app updater.
 | `sha256sums_x86_64` | the release's `October-Lantern-linux-x86_64.tar.gz.sha256` |
 | `sha256sums` | `sha256sum linux/aur/dev.october.lantern.desktop` |
 | `license` | `LICENSE` and `OCTOBER-BUS-LICENSE` (`Apache-2.0`) |
-| `depends` | `glibc`, `hicolor-icon-theme`, `libglvnd`, `libxcursor`, `libxi`, `libxkbcommon-x11`, `libxrandr` (needed by `winit`/`eframe` on X11/XWayland), and `tmux` (used to start sessions) |
+| `depends` | `glibc`, `hicolor-icon-theme`, `libglvnd`, `libxcursor`, `libxi`, `libxkbcommon-x11`, `libxrandr` (needed by `winit`/`eframe` on X11/XWayland), `tmux` (used to start sessions), and `xdg-utils` (`xdg-open` for browser sign-in and links) |
 | `.SRCINFO` | regenerated with `makepkg --printsrcinfo > .SRCINFO` after any `PKGBUILD` edit |
 
 ### Validate and test on Arch Linux

@@ -13,6 +13,7 @@ pkgbase = october-lantern-bin
 	depends = libxkbcommon-x11
 	depends = libxrandr
 	depends = tmux
+	depends = xdg-utils
 	provides = october-lantern
 	conflicts = october-lantern
 	options = !strip
