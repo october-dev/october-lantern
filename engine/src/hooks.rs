@@ -1,11 +1,12 @@
 //! Optional hooks for exact agent state.
 //!
 //! - `lantern-engine hook claude` is a Claude Code hook command (reads the hook JSON on stdin).
-//! - `lantern-engine hook codex <json>` is a Codex `notify` program (JSON as the last argument).
+//! - `lantern-engine hook codex` is a Codex hook command (reads the hook JSON on stdin) or,
+//!   when given a JSON argument, a legacy Codex `notify` program.
 //!
 //! Each writes the latest event for its session to the events folder, which the scanner reads.
-//! `hooks install` / `uninstall` edit `~/.claude/settings.json` and `~/.codex/config.toml`,
-//! backing both up first.
+//! `hooks install` / `uninstall` edit `~/.claude/settings.json`, `~/.codex/hooks.json` and
+//! `~/.codex/config.toml`, backing them up first.
 
 use std::fs;
 use std::io::Read;
@@ -105,7 +106,7 @@ pub(crate) fn continue_turn(prev: Option<&HookEvent>, mut ev: HookEvent) -> Hook
     if ev.prompt_id.is_some() {
         return ev;
     }
-    let same = ev.source == "claude"
+    let same = (ev.source == "claude" || ev.source == "codex")
         && prev.state == ev.state
         && prev.question_kind == ev.question_kind
         && (ev.question.is_none() || prev.question == ev.question)
@@ -139,27 +140,37 @@ pub fn run_hook(source: &str, arg: Option<String>) {
                 }
                 Ok(())
             }
-            "codex" => {
-                let raw = arg.context("codex notify passes JSON as an argument")?;
-                chain_previous_codex_notify(&raw);
-                let v: Value = serde_json::from_str(&raw)?;
-                let state = if v["type"] == "agent-turn-complete" { State::Waiting } else { State::Unknown };
-                write_event(&HookEvent {
-                    source: "codex".into(),
-                    state,
-                    session_id: v["thread-id"].as_str().map(String::from),
-                    cwd: v["cwd"].as_str().map(String::from),
-                    message: v["last-assistant-message"].as_str().map(|t| truncate(t, 2000)),
-                    question: None,
-                    question_kind: None,
-                    question_detail: None,
-                    prompt_id: None,
-                    choices: None,
-                    transcript_path: None,
-                    ancestors: crate::procs::ancestors_of(std::process::id()),
-                    at: now_ms(),
-                })
-            }
+            "codex" => match arg {
+                Some(raw) => {
+                    chain_previous_codex_notify(&raw);
+                    let v: Value = serde_json::from_str(&raw)?;
+                    let state = if v["type"] == "agent-turn-complete" { State::Waiting } else { State::Unknown };
+                    write_event(&HookEvent {
+                        source: "codex".into(),
+                        state,
+                        session_id: v["thread-id"].as_str().map(String::from),
+                        cwd: v["cwd"].as_str().map(String::from),
+                        message: v["last-assistant-message"].as_str().map(|t| truncate(t, 2000)),
+                        question: None,
+                        question_kind: None,
+                        question_detail: None,
+                        prompt_id: None,
+                        choices: None,
+                        transcript_path: None,
+                        ancestors: crate::procs::ancestors_of(std::process::id()),
+                        at: now_ms(),
+                    })
+                }
+                None => {
+                    let mut input = String::new();
+                    std::io::stdin().read_to_string(&mut input)?;
+                    let v: Value = serde_json::from_str(&input)?;
+                    if let Some(ev) = codex_hook_event(&v) {
+                        write_event(&ev)?;
+                    }
+                    Ok(())
+                }
+            },
             other => bail!("unknown hook source {other}"),
         }
     })();
@@ -249,6 +260,47 @@ pub(crate) fn claude_event(v: &Value) -> Option<HookEvent> {
         question_detail: detail,
         prompt_id,
         choices,
+        transcript_path: v["transcript_path"].as_str().map(String::from),
+        ancestors,
+        at,
+    })
+}
+
+/// Reduces one Codex `hooks.json` payload to an event, or `None` for events that say nothing
+/// about whether the session needs you.
+pub(crate) fn codex_hook_event(v: &Value) -> Option<HookEvent> {
+    let ancestors = crate::procs::ancestors_of(std::process::id());
+    let session_id = v["session_id"].as_str().map(String::from);
+    let at = now_ms();
+    let mut detail = None;
+    let (state, question, question_kind, message) = match v["hook_event_name"].as_str().unwrap_or("") {
+        "PermissionRequest" => {
+            let tool = v["tool_name"].as_str().unwrap_or("a tool");
+            let (question, full) = permission_question(tool, &v["tool_input"]);
+            detail = full;
+            (State::NeedsInput, Some(question), Some(QuestionKind::Permission), None)
+        }
+        "Stop" => (State::Waiting, None, None, v["last_assistant_message"].as_str().map(|t| truncate(t, 2000))),
+        "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" => (State::Working, None, None, None),
+        _ => return None,
+    };
+    let asks = v["hook_event_name"] == "PermissionRequest";
+    let prompt_id = (asks && question_kind.is_some_and(QuestionKind::answered_with_keys)).then(|| {
+        use sha2::Digest;
+        let h = sha2::Sha256::digest(format!("{}|{}|{}|{at}", session_id.as_deref().unwrap_or(""), v["tool_name"], v["tool_input"]));
+        h[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
+    });
+    Some(HookEvent {
+        source: "codex".into(),
+        state,
+        session_id,
+        cwd: v["cwd"].as_str().map(String::from),
+        message,
+        question,
+        question_kind,
+        question_detail: detail,
+        prompt_id,
+        choices: None,
         transcript_path: v["transcript_path"].as_str().map(String::from),
         ancestors,
         at,
@@ -375,6 +427,7 @@ pub fn read_events() -> Vec<HookEvent> {
 // ---------- install / uninstall ----------
 
 const CLAUDE_EVENTS: [&str; 6] = ["PermissionRequest", "Notification", "Stop", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure"];
+const CODEX_EVENTS: [&str; 4] = ["PermissionRequest", "Stop", "UserPromptSubmit", "PostToolUse"];
 
 fn hook_binary() -> PathBuf {
     support_dir().join("bin").join(format!("lantern-engine{}", std::env::consts::EXE_SUFFIX))
@@ -441,6 +494,12 @@ pub(crate) fn claude_hook_command(engine: &Path) -> String {
     format!("\"{}\" hook claude", engine.display())
 }
 
+/// The Codex `hooks.json` command (reads hook JSON on stdin).
+#[cfg(windows)]
+pub(crate) fn codex_hook_command(engine: &Path) -> String {
+    format!("\"{}\" hook codex", engine.display())
+}
+
 /// The Codex `notify` program; Codex appends the event JSON as the last argument.
 #[cfg(windows)]
 pub(crate) fn codex_notify_command(engine: &Path) -> Vec<String> {
@@ -452,6 +511,13 @@ pub(crate) fn codex_notify_command(engine: &Path) -> Vec<String> {
 pub(crate) fn claude_hook_command(engine: &Path) -> String {
     let q = shell_quote(engine);
     format!("[ -x {q} ] && {q} hook claude; exit 0")
+}
+
+/// The Codex `hooks.json` command (reads hook JSON on stdin): does nothing if Lantern was removed.
+#[cfg(unix)]
+pub(crate) fn codex_hook_command(engine: &Path) -> String {
+    let q = shell_quote(engine);
+    format!("[ -x {q} ] && {q} hook codex; exit 0")
 }
 
 /// The Codex `notify` program. Codex appends the event JSON as the last argument, which becomes $1.
@@ -560,12 +626,29 @@ fn claude_settings_path() -> PathBuf {
     home().join(".claude/settings.json")
 }
 
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+}
+
 fn codex_config_path() -> PathBuf {
-    home().join(".codex/config.toml")
+    codex_home().join("config.toml")
+}
+
+fn codex_hooks_path() -> PathBuf {
+    codex_home().join("hooks.json")
 }
 
 fn codex_previous_path() -> PathBuf {
-    support_dir().join("codex-notify-previous.json")
+    let default = home().join(".codex");
+    let dir = codex_home();
+    if dir == default {
+        support_dir().join("codex-notify-previous.json")
+    } else {
+        use sha2::Digest;
+        let h = sha2::Sha256::digest(dir.to_string_lossy().as_bytes());
+        let tag: String = h[..4].iter().map(|b| format!("{b:02x}")).collect();
+        support_dir().join(format!("codex-notify-previous-{tag}.json"))
+    }
 }
 
 fn chain_previous_codex_notify(raw: &str) {
@@ -611,6 +694,12 @@ pub fn install() -> Result<()> {
     let codex_path = codex_config_path();
     let mut doc: toml_edit::DocumentMut =
         fs::read_to_string(&codex_path).unwrap_or_default().parse().context("~/.codex/config.toml is not valid TOML")?;
+    let codex_hooks_file = codex_hooks_path();
+    let mut codex_hooks: Value = match fs::read(&codex_hooks_file) {
+        Ok(b) => serde_json::from_slice(&b).context("~/.codex/hooks.json is not valid JSON")?,
+        Err(_) => json!({}),
+    };
+    codex_hooks.as_object().context("~/.codex/hooks.json is not a JSON object")?;
 
     let engine = install_hook_binary()?;
 
@@ -625,7 +714,17 @@ pub fn install() -> Result<()> {
             .push(json!({"hooks": [{"type": "command", "command": command, "timeout": 5}]}));
     }
 
-    // Codex
+    // Codex (hooks.json for PermissionRequest/turn events + legacy notify for older versions)
+    remove_claude_hooks(&mut codex_hooks);
+    let codex_command = codex_hook_command(&engine);
+    let chooks = codex_hooks.as_object_mut().unwrap().entry("hooks").or_insert_with(|| json!({}));
+    for event in CODEX_EVENTS {
+        let list = chooks.as_object_mut().context("hooks.json hooks is not an object")?.entry(event).or_insert_with(|| json!([]));
+        list.as_array_mut()
+            .context("hook list is not an array")?
+            .push(json!({"hooks": [{"type": "command", "command": codex_command, "timeout": 5}]}));
+    }
+
     if let Some(prev) = codex_notify(&doc)
         && !prev.iter().any(|a| a.contains("lantern-engine"))
     {
@@ -640,10 +739,16 @@ pub fn install() -> Result<()> {
 
     write_both(&[
         (claude_path.clone(), (serde_json::to_string_pretty(&settings)? + "\n").into_bytes()),
+        (codex_hooks_file.clone(), (serde_json::to_string_pretty(&codex_hooks)? + "\n").into_bytes()),
         (codex_path.clone(), doc.to_string().into_bytes()),
     ])?;
     println!("Claude Code: added Lantern to {} hooks in {}", CLAUDE_EVENTS.join(", "), claude_path.display());
-    println!("Codex: set notify in {}", codex_path.display());
+    println!(
+        "Codex: added Lantern to {} hooks in {} and set notify in {}",
+        CODEX_EVENTS.join(", "),
+        codex_hooks_file.display(),
+        codex_path.display()
+    );
     println!("Restart running agents for the hooks to take effect.");
     Ok(())
 }
@@ -660,6 +765,16 @@ pub fn uninstall() -> Result<()> {
             changes.push((path.clone(), (serde_json::to_string_pretty(&settings)? + "\n").into_bytes()));
         }
         println!("Claude Code: removing {removed} Lantern hook(s)");
+    }
+
+    let hooks_path = codex_hooks_path();
+    if let Ok(b) = fs::read(&hooks_path) {
+        let mut codex_hooks: Value = serde_json::from_slice(&b).context("~/.codex/hooks.json is not valid JSON")?;
+        let removed = remove_claude_hooks(&mut codex_hooks);
+        if removed > 0 {
+            changes.push((hooks_path.clone(), (serde_json::to_string_pretty(&codex_hooks)? + "\n").into_bytes()));
+        }
+        println!("Codex: removing {removed} Lantern hook(s)");
     }
 
     let path = codex_config_path();
@@ -763,12 +878,36 @@ pub fn status() -> Result<()> {
             (CLAUDE_EVENTS.iter().all(|e| hooked(e)), CLAUDE_EVENTS.iter().any(|e| hooked(e)))
         })
         .unwrap_or((false, false));
-    let codex = fs::read_to_string(codex_config_path())
+    let codex_notify_on = fs::read_to_string(codex_config_path())
         .ok()
         .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
         .and_then(|d| codex_notify(&d))
         .is_some_and(|n| n.iter().any(|a| a.contains("lantern-engine")));
-    // `claudeOutdated`: an older Lantern's hooks, without some of the events this one needs.
-    println!("{}", json!({"claude": claude.0, "claudeOutdated": claude.1 && !claude.0, "codex": codex}));
+    let codex_hooks = fs::read(codex_hooks_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .map(|s| {
+            let hooked = |event: &str| {
+                s["hooks"][event]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|g| g["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(is_ours)))
+            };
+            (CODEX_EVENTS.iter().all(|e| hooked(e)), CODEX_EVENTS.iter().any(|e| hooked(e)))
+        })
+        .unwrap_or((false, false));
+    let codex_all = codex_notify_on && codex_hooks.0;
+    let codex_any = codex_notify_on || codex_hooks.1;
+    // `claudeOutdated` / `codexOutdated`: an older Lantern's hooks, missing events this one needs.
+    println!(
+        "{}",
+        json!({
+            "claude": claude.0,
+            "claudeOutdated": claude.1 && !claude.0,
+            "codex": codex_all,
+            "codexOutdated": codex_any && !codex_all,
+        })
+    );
     Ok(())
 }

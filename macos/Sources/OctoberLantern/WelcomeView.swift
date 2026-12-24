@@ -228,7 +228,7 @@ struct WelcomeView: View {
                     ProgressView().controlSize(.small)
                 } else {
                     VStack(alignment: .trailing, spacing: 4) {
-                        Button(hooks.claudeOutdated ? "Update" : "Turn On") {
+                        Button(hooks.anyOutdated ? "Update" : "Turn On") {
                             hooksError = nil
                             Task {
                                 let out = await hooks.set(true)

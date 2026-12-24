@@ -182,6 +182,9 @@ fn hooks_install_uninstall_and_missing_app() {
     assert!(settings.contains("\"model\": \"opus\""));
     assert_eq!(settings.matches("hook claude").count(), 6);
     assert!(settings.contains("PermissionRequest"));
+    let codex_hooks = fs::read_to_string(home.join(".codex/hooks.json")).unwrap();
+    assert_eq!(codex_hooks.matches("hook codex").count(), 4);
+    assert!(codex_hooks.contains("PermissionRequest"));
     let config = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
     assert!(config.contains("lantern-engine") && config.contains("[tui]"));
     assert!(hooks::support_dir().join("bin").join(format!("lantern-engine{}", std::env::consts::EXE_SUFFIX)).exists());
@@ -189,6 +192,7 @@ fn hooks_install_uninstall_and_missing_app() {
     // Installing twice doesn't duplicate anything, and the second backup doesn't overwrite the first.
     hooks::install().unwrap();
     assert_eq!(fs::read_to_string(home.join(".claude/settings.json")).unwrap().matches("hook claude").count(), 6);
+    assert_eq!(fs::read_to_string(home.join(".codex/hooks.json")).unwrap().matches("hook codex").count(), 4);
     let backups = fs::read_dir(home.join(".claude"))
         .unwrap()
         .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("lantern-backup"))
@@ -201,6 +205,8 @@ fn hooks_install_uninstall_and_missing_app() {
         let gone = home.join("nowhere/lantern-engine");
         let out = Command::new("/bin/sh").args(["-c", &hooks::claude_hook_command(&gone)]).output().unwrap();
         assert!(out.status.success() && out.stdout.is_empty());
+        let out = Command::new("/bin/sh").args(["-c", &hooks::codex_hook_command(&gone)]).output().unwrap();
+        assert!(out.status.success() && out.stdout.is_empty());
         let codex = hooks::codex_notify_command(&gone);
         let out = Command::new(&codex[0]).args(&codex[1..]).arg("{\"type\":\"agent-turn-complete\"}").output().unwrap();
         assert!(out.status.success());
@@ -210,6 +216,8 @@ fn hooks_install_uninstall_and_missing_app() {
     let settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap()).unwrap();
     let original: serde_json::Value = serde_json::from_str(theirs).unwrap();
     assert_eq!(settings, original, "settings are back to what the user had");
+    let codex_hooks = fs::read_to_string(home.join(".codex/hooks.json")).unwrap();
+    assert!(!codex_hooks.contains("lantern-engine"));
     let config = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
     assert!(config.contains("their-notifier") && !config.contains("lantern-engine"));
     assert!(!hooks::support_dir().exists());
@@ -226,6 +234,26 @@ fn hooks_install_uninstall_and_missing_app() {
     fs::write(home.join(".codex"), "not a folder").unwrap();
     assert!(hooks::install().is_err());
     assert_eq!(fs::read_to_string(home.join(".claude/settings.json")).unwrap(), before);
+
+    // CODEX_HOME overrides ~/.codex for hooks.json, config.toml, and its saved previous notifier.
+    let custom_a = home.join("custom-codex-a");
+    let custom_b = home.join("custom-codex-b");
+    fs::create_dir_all(&custom_a).unwrap();
+    fs::create_dir_all(&custom_b).unwrap();
+    fs::write(custom_a.join("config.toml"), "notify = [\"notifier-a\"]\n").unwrap();
+    fs::write(custom_b.join("config.toml"), "notify = [\"notifier-b\"]\n").unwrap();
+    unsafe { std::env::set_var("CODEX_HOME", &custom_a) };
+    hooks::install().unwrap();
+    assert!(fs::read_to_string(custom_a.join("hooks.json")).unwrap().contains("PermissionRequest"));
+    unsafe { std::env::set_var("CODEX_HOME", &custom_b) };
+    hooks::install().unwrap();
+    assert!(fs::read_to_string(custom_b.join("hooks.json")).unwrap().contains("PermissionRequest"));
+    hooks::uninstall().unwrap();
+    assert!(fs::read_to_string(custom_b.join("config.toml")).unwrap().contains("notifier-b"));
+    unsafe { std::env::set_var("CODEX_HOME", &custom_a) };
+    hooks::uninstall_everything().unwrap();
+    assert!(fs::read_to_string(custom_a.join("config.toml")).unwrap().contains("notifier-a"));
+    unsafe { std::env::remove_var("CODEX_HOME") };
 }
 
 #[test]
@@ -1537,6 +1565,68 @@ fn answers_become_the_terminals_keys() {
     a.prompt_id = Some("t-1".into());
     assert!(crate::serve::keys_for(&a, vec![Char('1')], None).is_err());
     assert!(crate::serve::keys_for(&a, vec![Char('1')], Some("t-1".into())).is_ok());
+
+    // Codex CLI approval modal shortcuts: y to approve once, Escape to decline.
+    let mut codex = agent_for(2, 2, Some("ttys005"));
+    codex.kind = Kind::Codex;
+    codex.question_kind = Some(QuestionKind::Permission);
+    codex.prompt_id = Some("codex-p1".into());
+    assert_eq!(keys(&codex, Answer::Yes), Some(vec![Char('y')]));
+    assert_eq!(keys(&codex, Answer::No), Some(vec![Escape]));
+    assert_eq!(keys(&codex, Answer::Always), None);
+    assert!(crate::serve::keys_for(&codex, vec![Char('y')], None).is_err());
+    assert!(crate::serve::keys_for(&codex, vec![Char('y')], Some("other".into())).is_err());
+    assert!(crate::serve::keys_for(&codex, vec![Char('y')], Some("codex-p1".into())).is_ok());
+}
+
+#[test]
+fn codex_permission_request_hook_builds_prompt_and_clears_on_tool_finish() {
+    let req = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "thread-1",
+        "turn_id": "turn-1",
+        "cwd": "/tmp/project",
+        "transcript_path": "/tmp/rollout.jsonl",
+        "tool_name": "Bash",
+        "tool_input": {"command": "rm -rf build/cache"}
+    });
+    let ev = hooks::codex_hook_event(&req).unwrap();
+    assert_eq!(ev.source, "codex");
+    assert_eq!((ev.state, ev.question_kind), (State::NeedsInput, Some(QuestionKind::Permission)));
+    assert_eq!(ev.question.as_deref(), Some("Permission to run Bash · rm -rf build/cache"));
+    assert_eq!(ev.question_detail.as_deref(), Some("rm -rf build/cache"));
+    assert!(ev.prompt_id.is_some());
+    assert!(ev.choices.is_none());
+
+    let patch = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "thread-1",
+        "turn_id": "turn-2",
+        "cwd": "/tmp/project",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "/tmp/project/src/main.rs"}
+    });
+    let patch_ev = hooks::codex_hook_event(&patch).unwrap();
+    assert_eq!((patch_ev.state, patch_ev.question_kind), (State::NeedsInput, Some(QuestionKind::Permission)));
+    assert!(patch_ev.question.as_deref().unwrap().contains("main.rs"), "{:?}", patch_ev.question);
+    assert_ne!(ev.prompt_id, patch_ev.prompt_id);
+
+    let done = hooks::codex_hook_event(&serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "thread-1"
+    }))
+    .unwrap();
+    assert_eq!((done.state, done.question_kind, done.prompt_id), (State::Working, None, None));
+
+    let stop = hooks::codex_hook_event(&serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": "thread-1",
+        "last_assistant_message": "All done."
+    }))
+    .unwrap();
+    assert_eq!(stop.state, State::Waiting);
+    assert_eq!(stop.message.as_deref(), Some("All done."));
+    assert!(hooks::codex_hook_event(&serde_json::json!({"hook_event_name": "PreCompact"})).is_none());
 }
 
 /// By hand, against a running Bus: `LANTERN_BUS_E2E_TO=<agent's Bus id>
@@ -2257,6 +2347,34 @@ fn an_unreadable_session_file_is_a_failed_read() {
     assert!(crate::readers::pi::history(&dir.join("missing.jsonl")).is_none());
     assert!(crate::readers::gemini::history(&dir.join("missing.jsonl")).is_none());
     assert!(crate::readers::grok::history(&dir.join("missing.jsonl")).is_none());
+}
+
+#[test]
+fn daemon_backed_codex_hook_matches_by_session_id() {
+    let mut ev = hooks::codex_hook_event(&serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "thread-daemon-42",
+        "cwd": "/tmp/project",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"}
+    }))
+    .unwrap();
+    // Simulate a hook spawned by a shared daemon rather than the terminal client's process tree.
+    ev.ancestors = vec![99999];
+    let other = hooks::codex_hook_event(&serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "thread-other",
+        "cwd": "/tmp/project",
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"}
+    }))
+    .unwrap();
+    let transcript = crate::model::SessionStatus { session_id: Some("thread-daemon-42".into()), ..Default::default() };
+    let events = vec![other, ev];
+    let matched = scanner::match_codex_hook_by_session(&events, Kind::Codex, Some(&transcript)).unwrap();
+    assert_eq!(matched.session_id.as_deref(), Some("thread-daemon-42"));
+    assert_eq!(matched.question_kind, Some(QuestionKind::Permission));
+    assert!(scanner::match_codex_hook_by_session(&events, Kind::Claude, Some(&transcript)).is_none());
 }
 
 #[test]
