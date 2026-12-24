@@ -1303,20 +1303,47 @@ pub mod aider {
         Agent(String),
     }
 
+    /// Parses a CommonMark fence opener (3+ backticks with no backticks in the info string, or 3+ tildes).
+    fn fence_open(trimmed: &str) -> Option<(char, usize)> {
+        let ch = trimmed.chars().next()?;
+        if ch != '`' && ch != '~' {
+            return None;
+        }
+        let len = trimmed.chars().take_while(|&c| c == ch).count();
+        if len < 3 {
+            return None;
+        }
+        if ch == '`' && trimmed[len..].contains('`') {
+            return None;
+        }
+        Some((ch, len))
+    }
+
+    /// True when `trimmed` closes an open fence `(ch, open_len)` per CommonMark.
+    fn fence_close(trimmed: &str, ch: char, open_len: usize) -> bool {
+        let len = trimmed.chars().take_while(|&c| c == ch).count();
+        len >= open_len && trimmed[len..].trim().is_empty()
+    }
+
     fn parse_blocks(session_body: &str) -> Vec<Block> {
         let mut blocks = Vec::new();
         let mut user_lines: Vec<String> = Vec::new();
         let mut agent_lines: Vec<String> = Vec::new();
-        let mut awaiting_reply = false;
-        let mut in_code_fence = false;
+        // True before the first LLM prompt or after a local slash command (`/git`, `/add`, …):
+        // no assistant reply is expected until the next LLM prompt.
+        let mut in_local_command = true;
+        // True while skipping a `> ...` Aider tool/cost banner and its un-prefixed continuation
+        // lines; cleared on the next blank line so automatic reflection/correction replies still parse.
+        let mut in_tool_output = false;
+        let mut code_fence: Option<(char, usize)> = None;
         let mut prev_blank = true;
 
-        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>, awaiting: &mut bool| {
+        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>, local: &mut bool| {
             if !lines.is_empty() {
                 let text = lines.join("\n").trim().to_string();
                 lines.clear();
                 if !text.is_empty() {
-                    *awaiting = starts_llm_turn(&text);
+                    *local = !starts_llm_turn(&text);
                     blocks.push(Block::User(text));
                 }
             }
@@ -1334,53 +1361,66 @@ pub mod aider {
         for raw in session_body.lines() {
             let line = raw.trim_end_matches('\r');
             let trimmed = line.trim_start();
-            if awaiting_reply && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-                flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
-                in_code_fence = !in_code_fence;
-                agent_lines.push(line.to_string());
-                prev_blank = false;
-                continue;
+            if let Some((ch, len)) = code_fence {
+                // An interrupted reply can leave a fence unclosed; Aider's `> ...` notice or a
+                // blank-line-separated `#### ` prompt ends the interrupted reply.
+                if prev_blank && (line.starts_with('>') || line.starts_with("#### ") || line == "####") {
+                    code_fence = None;
+                } else {
+                    if fence_close(trimmed, ch, len) {
+                        code_fence = None;
+                    }
+                    agent_lines.push(line.to_string());
+                    prev_blank = line.trim().is_empty();
+                    continue;
+                }
             }
-            if in_code_fence {
+            if !in_local_command
+                && !in_tool_output
+                && let Some(open) = fence_open(trimmed)
+            {
+                flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
+                code_fence = Some(open);
                 agent_lines.push(line.to_string());
                 prev_blank = false;
                 continue;
             }
             if let Some(rest) = line.strip_prefix("#### ") {
                 flush_agent(&mut blocks, &mut agent_lines);
+                in_tool_output = false;
                 let cleaned = rest.strip_suffix("  ").unwrap_or(rest);
                 user_lines.push(cleaned.to_string());
                 prev_blank = false;
             } else if line == "####" {
                 flush_agent(&mut blocks, &mut agent_lines);
+                in_tool_output = false;
                 user_lines.push(String::new());
                 prev_blank = false;
             } else if line.starts_with('>') {
-                flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
-                if prev_blank || !awaiting_reply {
-                    // Aider writes tool/cost banners (`> Tokens: ...`, `> Applied edit...`) after
-                    // a blank line; any continuation lines belong to that tool output, not a reply.
+                flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
+                if prev_blank || in_local_command || in_tool_output {
                     flush_agent(&mut blocks, &mut agent_lines);
-                    awaiting_reply = false;
+                    in_tool_output = true;
                 } else {
                     agent_lines.push(line.to_string());
                 }
                 prev_blank = false;
             } else if line.trim().is_empty() {
-                flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
+                flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
+                in_tool_output = false;
                 if !agent_lines.is_empty() {
                     agent_lines.push(String::new());
                 }
                 prev_blank = true;
             } else {
-                flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
-                if awaiting_reply {
+                flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
+                if !in_local_command && !in_tool_output {
                     agent_lines.push(line.to_string());
                 }
                 prev_blank = false;
             }
         }
-        flush_user(&mut blocks, &mut user_lines, &mut awaiting_reply);
+        flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
         flush_agent(&mut blocks, &mut agent_lines);
         blocks
     }

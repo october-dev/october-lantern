@@ -2301,6 +2301,21 @@ fn aider_session_states_history_and_discovery() {
     let expected_reply = "Fixed the parser in `lib.rs`.\n```md\n#### heading inside fence\n> quoted\n```";
     assert_eq!(s.last_message.as_deref(), Some(expected_reply));
 
+    // Automatic correction reply after `> Tokens:` banner is kept as the new last_message.
+    let corrected = format!("{waiting}\nCorrected the edge case too.\n");
+    fs::write(&path, &corrected).unwrap();
+    let s = aider::parse(&path, 320);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("Corrected the edge case too."));
+
+    // Tilde-fenced reply containing literal backticks doesn't swallow the next prompt; an
+    // interrupted reply with an unclosed fence also yields to the next prompt after a blank line.
+    let fenced = format!(
+        "{header}\n#### show code\n\n~~~md\n```rs\nfn x() {{}}\n```\n~~~\n\n#### partial\n\n```rs\nfn broken()\n\n#### next prompt\n"
+    );
+    fs::write(&path, &fenced).unwrap();
+    assert_eq!(aider::parse(&path, 330).state, Some(State::Working));
+
     // Local slash command with multiline output does not overwrite last_message or stick on Working.
     let slash = format!("{waiting}\n#### /git status\n> On branch main\nnothing to commit\n");
     fs::write(&path, &slash).unwrap();
