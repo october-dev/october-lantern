@@ -25,32 +25,23 @@ while (($#)); do
 done
 
 command -v dpkg-deb >/dev/null || { echo "dpkg-deb is required to build a .deb package." >&2; exit 1; }
+command -v readelf >/dev/null || { echo "readelf (binutils) is required to inspect ELF architecture and glibc requirements." >&2; exit 1; }
 
+HOST_ARCH="$(uname -m)"
+[[ "$HOST_ARCH" != arm64 ]] || HOST_ARCH=aarch64
+if [[ -n "$TARBALL" && -z "$VERSION" ]]; then
+  echo "Pass --version when packaging an explicit --tarball so the .deb version matches the archive." >&2
+  exit 2
+fi
 if [[ -z "$VERSION" ]]; then
   VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/engine/Cargo.toml" | head -1)"
 fi
 [[ -n "$VERSION" ]] || { echo "Could not determine version; pass --version." >&2; exit 1; }
 
-HOST_ARCH="$(uname -m)"
-[[ "$HOST_ARCH" != arm64 ]] || HOST_ARCH=aarch64
 if [[ -z "$TARBALL" ]]; then
   TARBALL="$ROOT/build/October-Lantern-linux-$HOST_ARCH.tar.gz"
 fi
 [[ -f "$TARBALL" ]] || { echo "Missing release tarball: $TARBALL (run scripts/package-linux.sh or pass --tarball)." >&2; exit 1; }
-
-# Infer the Debian architecture from the tarball name when present, falling back to host arch.
-TARBALL_BASE="$(basename "$TARBALL")"
-case "$TARBALL_BASE" in
-  *x86_64*|*amd64*) DEB_ARCH=amd64 ;;
-  *aarch64*|*arm64*) DEB_ARCH=arm64 ;;
-  *)
-    case "$HOST_ARCH" in
-      x86_64)  DEB_ARCH=amd64 ;;
-      aarch64) DEB_ARCH=arm64 ;;
-      *) echo "Unsupported architecture: $HOST_ARCH" >&2; exit 1 ;;
-    esac
-    ;;
-esac
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -63,7 +54,29 @@ tar -xzf "$TARBALL" -C "$UNPACK"
 BINARIES=(october-lantern lantern-engine october-bus)
 DATA_FILES=(october-lantern.png LICENSE OCTOBER-BUS-LICENSE OCTOBER-BUS-COMMIT lantern-gnome-extension.zip)
 for f in "${BINARIES[@]}" "${DATA_FILES[@]}"; do
-  [[ -f "$UNPACK/$f" ]] || { echo "Release tarball is missing $f" >&2; exit 1; }
+  if [[ -L "$UNPACK/$f" || ! -f "$UNPACK/$f" ]]; then
+    echo "Release tarball must contain regular file $f (symlinks are not allowed)." >&2
+    exit 1
+  fi
+done
+
+# Determine the Debian architecture from the bundled ELF binaries themselves, not the filename or host.
+elf_deb_arch() {
+  local machine
+  machine="$(readelf -h "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p' | head -1)"
+  case "$machine" in
+    *"X86-64"*)  echo amd64 ;;
+    *"AArch64"*) echo arm64 ;;
+    *) echo "Unsupported ELF architecture in $1: ${machine:-unknown}" >&2; return 1 ;;
+  esac
+}
+DEB_ARCH="$(elf_deb_arch "$UNPACK/october-lantern")"
+for b in "${BINARIES[@]}"; do
+  bin_arch="$(elf_deb_arch "$UNPACK/$b")"
+  [[ "$bin_arch" == "$DEB_ARCH" ]] || {
+    echo "Architecture mismatch in tarball: $b is $bin_arch, expected $DEB_ARCH" >&2
+    exit 1
+  }
 done
 
 BUNDLE="$STAGE/usr/lib/october-lantern"
@@ -89,17 +102,13 @@ install -m 644 "$UNPACK/october-lantern.png" \
   "$STAGE/usr/share/pixmaps/dev.october.lantern.png"
 
 # Detect the highest GLIBC symbol version required by the bundled ELF binaries.
-LIBC_DEP="libc6"
-if command -v readelf >/dev/null; then
-  MAX_GLIBC="$(
-    for b in "${BINARIES[@]}"; do
-      readelf -V "$UNPACK/$b" 2>/dev/null || true
-    done | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true
-  )"
-  if [[ -n "$MAX_GLIBC" ]]; then
-    LIBC_DEP="libc6 (>= $MAX_GLIBC)"
-  fi
-fi
+MAX_GLIBC="$(
+  for b in "${BINARIES[@]}"; do
+    readelf -V "$UNPACK/$b" 2>/dev/null || true
+  done | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true
+)"
+[[ -n "$MAX_GLIBC" ]] || { echo "Could not detect required GLIBC version from bundled binaries." >&2; exit 1; }
+LIBC_DEP="libc6 (>= $MAX_GLIBC)"
 
 cat > "$STAGE/usr/share/doc/october-lantern/copyright" <<'COPYRIGHT'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
