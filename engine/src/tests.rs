@@ -234,6 +234,16 @@ fn hooks_install_uninstall_and_missing_app() {
     fs::write(home.join(".codex"), "not a folder").unwrap();
     assert!(hooks::install().is_err());
     assert_eq!(fs::read_to_string(home.join(".claude/settings.json")).unwrap(), before);
+
+    // CODEX_HOME overrides ~/.codex for both hooks.json and config.toml.
+    let custom_codex = home.join("custom-codex");
+    fs::create_dir_all(&custom_codex).unwrap();
+    unsafe { std::env::set_var("CODEX_HOME", &custom_codex) };
+    hooks::install().unwrap();
+    assert!(fs::read_to_string(custom_codex.join("hooks.json")).unwrap().contains("PermissionRequest"));
+    assert!(fs::read_to_string(custom_codex.join("config.toml")).unwrap().contains("lantern-engine"));
+    hooks::uninstall_everything().unwrap();
+    unsafe { std::env::remove_var("CODEX_HOME") };
 }
 
 #[test]

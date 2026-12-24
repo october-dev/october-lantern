@@ -626,12 +626,16 @@ fn claude_settings_path() -> PathBuf {
     home().join(".claude/settings.json")
 }
 
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
+}
+
 fn codex_config_path() -> PathBuf {
-    home().join(".codex/config.toml")
+    codex_home().join("config.toml")
 }
 
 fn codex_hooks_path() -> PathBuf {
-    home().join(".codex/hooks.json")
+    codex_home().join("hooks.json")
 }
 
 fn codex_previous_path() -> PathBuf {
