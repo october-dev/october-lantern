@@ -133,12 +133,12 @@ installs directly from the published `October-Lantern-linux-x86_64.tar.gz` relea
 not rebuild from source) and can only be updated after that release is published and its SHA-256 is
 known.
 
-**In-app updater note.** Lantern's own updater currently writes new releases into
-`~/.local/share/october-lantern/releases/<version>/` and rewrites
-`~/.local/share/applications/dev.october.lantern.desktop`, which shadows the package-managed
-`/usr/share/applications/dev.october.lantern.desktop` without touching `/usr/lib/october-lantern/`.
-Until a package-managed switch disables the in-app updater (tracked on #19), AUR users should update
-through their AUR helper rather than the in-app updater.
+**Updates and removal.** In 0.6.22, automatic updates are on by default. Lantern installs a newer
+release under `$XDG_DATA_HOME/october-lantern/releases/<tag>-<id>/` (normally under `~/.local/share`)
+and restarts into it when idle. Its user launcher takes priority over the packaged launcher, and
+Open at login moves to the new copy when enabled. Pacman leaves that copy behind. Settings ›
+Uninstall can remove user data before failing to trash the system bundle. Use pacman to remove the
+package. Turn off hooks and Open at login first if you want those integrations removed.
 
 ### Review the metadata against its sources
 
@@ -149,33 +149,47 @@ through their AUR helper rather than the in-app updater.
 | `sha256sums_x86_64` | the release's `October-Lantern-linux-x86_64.tar.gz.sha256` |
 | `sha256sums` | `sha256sum linux/aur/dev.october.lantern.desktop` |
 | `license` | `LICENSE` and `OCTOBER-BUS-LICENSE` (`Apache-2.0`) |
-| `depends` | `glibc`, `hicolor-icon-theme`, `libglvnd`, `libxcursor`, `libxi`, `libxkbcommon-x11`, `libxrandr` (needed by `winit`/`eframe` on X11/XWayland), `tmux` (used to start sessions), and `xdg-utils` (`xdg-open` for browser sign-in and links) |
+| `depends` | `glibc`, `hicolor-icon-theme`, `libglvnd`, `libxcursor`, `libxi`, `libxkbcommon-x11`, `libxrandr` (needed by `winit`/`eframe` on X11/XWayland), `tmux` (used to start sessions), `xdg-desktop-portal` and `xdg-desktop-portal-impl` (the desktop must provide FileChooser for New Session, with `xdg-desktop-portal-gtk` available where the existing backend lacks it), and `xdg-utils` (`xdg-open` for browser sign-in and links) |
+| `optdepends` | `gnome-shell-extension-appindicator` (tray icon on GNOME), `libsecret` (save sign-in and AI keys with a Secret Service keyring), `pipewire-audio` (record microphone audio for dictation), `whisper-cpp` (transcribe dictation locally), `xdg-desktop-portal-gtk` (folder picker when the desktop backend lacks FileChooser), and `xorg-xwayland` (edge pill on Wayland) |
 | `.SRCINFO` | regenerated with `makepkg --printsrcinfo > .SRCINFO` after any `PKGBUILD` edit |
 
 ### Validate and test on Arch Linux
 
-On a clean Arch Linux machine or container (`archlinux:latest` with `base-devel`, `namcap` and
-`desktop-file-utils`), build as a non-root user and install:
+On a clean Arch Linux machine or container (`archlinux:latest` with `base-devel`, `namcap`,
+`desktop-file-utils`, and the appropriate portal provider for the test desktop), run from
+`linux/aur/` as a non-root user:
 
 ```sh
 makepkg --printsrcinfo > .SRCINFO
 makepkg -s --noconfirm
 namcap PKGBUILD
-namcap october-lantern-bin-*.pkg.tar.zst
-sudo pacman -U --noconfirm october-lantern-bin-*.pkg.tar.zst
+package_file=$(makepkg --packagelist)
+namcap "$package_file"
+sudo pacman -U --noconfirm "$package_file"
 desktop-file-validate /usr/share/applications/dev.october.lantern.desktop
 /usr/bin/october-lantern --check-sidecar
 ```
 
-Confirm the pill, tray icon and New Session work on a desktop (or run `scripts/smoke-linux.py`
-against `/usr/lib/october-lantern/lantern-engine` and launch `/usr/bin/october-lantern` under Xvfb
-for a headless check), then verify clean removal:
+For an optional headless check, use a disposable checkout of the released commit with no existing
+`build/` directory. From its root, run `mkdir build && ln -s /usr/lib/october-lantern build/linux && python3 scripts/smoke-linux.py --bus`. This tests the installed engine and Bus.
+
+For the interactive check, launch from the app menu on a clean Arch desktop profile. Confirm the
+edge pill and tray icon. With a supported agent installed but no agents running or remembered
+folders, open New Session from a terminal context, choose a project folder and start an In Lantern
+session. Confirm the published candidate directs updates and removal to the package manager. Quit
+Lantern, then verify clean removal (confirming `/usr/bin/october-lantern`,
+`/usr/lib/october-lantern`, `/usr/share/applications/dev.october.lantern.desktop`, and
+`/usr/share/icons/hicolor/256x256/apps/dev.october.lantern.png` are gone):
 
 ```sh
 sudo pacman -Rns --noconfirm october-lantern-bin
 ```
 
 ### Publish, and later versions
+
+**Do not publish 0.6.22 to the AUR.** For the first submission, use a released bundle that delegates
+updates and removal to the package manager (#19, #53). Update the version and checksum and repeat
+validation before pushing.
 
 Push the reviewed `PKGBUILD`, `.SRCINFO` and `dev.october.lantern.desktop` to
 `ssh://aur@aur.archlinux.org/october-lantern-bin.git`. For each later release, bump `pkgver`, reset

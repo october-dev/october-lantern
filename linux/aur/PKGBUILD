@@ -16,7 +16,17 @@ depends=(
   'libxkbcommon-x11'
   'libxrandr'
   'tmux'
+  'xdg-desktop-portal'
+  'xdg-desktop-portal-impl'
   'xdg-utils'
+)
+optdepends=(
+  'gnome-shell-extension-appindicator: tray icon on GNOME'
+  'libsecret: save sign-in and AI keys with a Secret Service keyring'
+  'pipewire-audio: record microphone audio for dictation'
+  'whisper-cpp: transcribe dictation locally'
+  'xdg-desktop-portal-gtk: folder picker when the desktop backend lacks FileChooser'
+  'xorg-xwayland: edge pill on Wayland'
 )
 provides=('october-lantern')
 conflicts=('october-lantern')
