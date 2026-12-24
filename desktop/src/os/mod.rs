@@ -349,6 +349,28 @@ pub fn installed_bundle(dir: &Path) -> bool {
             .any(|folder| folder.file_name().is_some_and(|name| name == "target") || folder.join("desktop/Cargo.toml").is_file())
 }
 
+/// Whether `dir` belongs to a Linux package manager (AUR, `.deb`, Flatpak, or an explicit
+/// `.package-managed` marker beside the binary). Package-managed installs disable the in-app
+/// updater and in-app app removal so Lantern never fights pacman, apt, or Flatpak.
+pub fn package_managed_dir(dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    dir.join(".package-managed").is_file() || (dir.starts_with("/usr") && !dir.starts_with("/usr/local")) || dir.starts_with("/app")
+}
+
+/// Whether this running Lantern is managed by a Linux package manager (`LANTERN_PACKAGE_MANAGED=1`
+/// or installed under a package-managed directory).
+pub fn package_managed() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    if std::env::var_os("LANTERN_PACKAGE_MANAGED").is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")) {
+        return true;
+    }
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(package_managed_dir)).unwrap_or(false)
+}
+
 /// Uninstalling, except for the app itself (Swift `Support.uninstall`): the hooks, restoring the
 /// agents' own settings, and Lantern's data folder (the engine's `hooks remove-all`), the desktop
 /// integrations, and the settings. Best effort; each failure says what's left and how to remove it.
@@ -406,6 +428,21 @@ mod tests {
         let packaged = checkout.join("build").join("linux");
         make(&packaged, true);
         assert!(!installed_bundle(&packaged), "a package built inside the repo");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn package_managed_dir_recognizes_system_prefixes_and_marker_file() {
+        let root = std::env::temp_dir().join(format!("lantern-pkg-{}", uuid::Uuid::new_v4().simple()));
+        let marked = root.join("custom-prefix");
+        std::fs::create_dir_all(&marked).unwrap();
+        assert!(!package_managed_dir(&marked));
+        std::fs::write(marked.join(".package-managed"), b"").unwrap();
+        assert_eq!(package_managed_dir(&marked), cfg!(target_os = "linux"));
+        assert_eq!(package_managed_dir(Path::new("/usr/lib/october-lantern")), cfg!(target_os = "linux"));
+        assert_eq!(package_managed_dir(Path::new("/app/lib/october-lantern")), cfg!(target_os = "linux"));
+        assert!(!package_managed_dir(Path::new("/usr/local/lib/october-lantern")));
+        assert!(!package_managed_dir(&root.join("Downloads").join("October-Lantern")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

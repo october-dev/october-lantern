@@ -127,6 +127,10 @@ impl Lantern {
     /// and restarts (the Mac's "Install Update" step). Already installed by the daily check, it
     /// restarts into it.
     pub(super) fn check_updates(&mut self) {
+        if self.model.system.package_managed {
+            self.show("Updates are managed by your package manager.");
+            return;
+        }
         if let Some(path) = self.upkeep.installed.take() {
             return self.restart_into(&path);
         }
@@ -214,6 +218,9 @@ impl Lantern {
 
     /// Daily, when automatic updates are on (the first check soon after start).
     pub(super) fn upkeep_tick(&mut self) {
+        if self.model.system.package_managed {
+            return;
+        }
         let due = self.upkeep.checked.is_none_or(|at| at.elapsed() >= UPDATE_EVERY);
         if due
             && self.model.prefs.automatic_updates

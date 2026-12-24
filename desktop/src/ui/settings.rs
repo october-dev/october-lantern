@@ -281,7 +281,9 @@ fn general(ui: &mut Ui, cx: &mut Ctx) {
         ) {
             cx.emit(UiAction::ChangeSetting(SettingChange::PointAskHotkey(value)));
         }
-        toggle(ui, cx, "Check for updates automatically", cx.model.prefs.automatic_updates, SettingChange::AutomaticUpdates);
+        if !cx.model.system.package_managed {
+            toggle(ui, cx, "Check for updates automatically", cx.model.prefs.automatic_updates, SettingChange::AutomaticUpdates);
+        }
     });
     group(ui, Some("New sessions and tasks"), |ui| {
         toggle(
@@ -578,19 +580,23 @@ fn about(ui: &mut Ui, cx: &mut Ctx) {
             });
         });
         ui.add_space(14.0);
-        let newer = cx.model.system.update.as_ref().is_some_and(|update| update.newer);
-        let title = if cx.model.system.checking_updates {
-            "Checking…"
-        } else if newer {
-            "Install Update…"
+        if cx.model.system.package_managed {
+            caption(ui, "Updates are managed by your package manager.");
         } else {
-            "Check for Updates…"
-        };
-        if row(ui, |ui| ui.add_enabled(!cx.model.system.checking_updates, egui::Button::new(title)).clicked()) {
-            cx.emit(UiAction::CheckUpdates);
-        }
-        if let Some(update) = &cx.model.system.update {
-            caption(ui, &if update.newer { format!("Version {} is available.", update.version) } else { "You're up to date.".into() });
+            let newer = cx.model.system.update.as_ref().is_some_and(|update| update.newer);
+            let title = if cx.model.system.checking_updates {
+                "Checking…"
+            } else if newer {
+                "Install Update…"
+            } else {
+                "Check for Updates…"
+            };
+            if row(ui, |ui| ui.add_enabled(!cx.model.system.checking_updates, egui::Button::new(title)).clicked()) {
+                cx.emit(UiAction::CheckUpdates);
+            }
+            if let Some(update) = &cx.model.system.update {
+                caption(ui, &if update.newer { format!("Version {} is available.", update.version) } else { "You're up to date.".into() });
+            }
         }
     });
     if crate::analytics::available() {
@@ -620,17 +626,21 @@ fn about(ui: &mut Ui, cx: &mut Ctx) {
         }
     });
     group(ui, None, |ui| {
-        // Neutral like the Mac's Form button; only the confirmation's Uninstall is red.
-        if button_row(ui, "Uninstall October Lantern…") {
-            cx.view.settings_uninstall = true;
+        if cx.model.system.package_managed {
+            caption(ui, "Installed by your package manager. Remove October Lantern with your package manager.");
+        } else {
+            // Neutral like the Mac's Form button; only the confirmation's Uninstall is red.
+            if button_row(ui, "Uninstall October Lantern…") {
+                cx.view.settings_uninstall = true;
+            }
+            caption(
+                ui,
+                &format!(
+                    "Signs out of October, removes the hooks (restoring your agents' settings), support files and settings, then {}.",
+                    removal(cx)
+                ),
+            );
         }
-        caption(
-            ui,
-            &format!(
-                "Signs out of October, removes the hooks (restoring your agents' settings), support files and settings, then {}.",
-                removal(cx)
-            ),
-        );
     });
 }
 
@@ -910,6 +920,22 @@ mod tests {
         assert_eq!(screen.click("Install Update…"), vec![UiAction::CheckUpdates]);
         screen.model.system.checking_updates = true;
         assert!(screen.click("Checking…").is_empty());
+    }
+
+    #[test]
+    fn package_managed_install_hides_in_app_update_and_uninstall_controls() {
+        let mut general = Screen::new(0);
+        general.model.system.package_managed = true;
+        let general_texts: Vec<String> = texts(&general.frame(Vec::new()).1).into_iter().map(|(t, _)| t).collect();
+        assert!(!general_texts.iter().any(|t| t == "Check for updates automatically"));
+
+        let mut about = Screen::new(3);
+        about.model.system.package_managed = true;
+        let about_texts: Vec<String> = texts(&about.frame(Vec::new()).1).into_iter().map(|(t, _)| t).collect();
+        assert!(!about_texts.iter().any(|t| t == "Check for Updates…"));
+        assert!(!about_texts.iter().any(|t| t == "Uninstall October Lantern…"));
+        assert!(about_texts.iter().any(|t| t.contains("Updates are managed by your package manager.")));
+        assert!(about_texts.iter().any(|t| t.contains("Remove October Lantern with your package manager.")));
     }
 
     #[test]

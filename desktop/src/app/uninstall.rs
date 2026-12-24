@@ -14,6 +14,12 @@ impl Lantern {
         if self.model.system.uninstall == Uninstall::Removing {
             return;
         }
+        if self.model.system.package_managed {
+            self.model.system.uninstall = Uninstall::AppFailed {
+                message: "October Lantern was installed by your package manager. Remove it with your package manager.".into(),
+            };
+            return;
+        }
         super::trace!("uninstall: removing");
         self.model.system.uninstall = Uninstall::Removing;
         self.installed = self.model.prefs.bundle.clone().map(PathBuf::from);
@@ -55,6 +61,9 @@ impl Lantern {
     /// update runs from Lantern's data folder.
     pub(super) fn note_install_folder(&mut self) {
         let Some(folder) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) else { return };
+        if crate::os::package_managed_dir(&folder) {
+            return;
+        }
         if crate::os::installed_bundle(&folder) && !folder.starts_with(crate::settings::data_dir()) {
             let folder = folder.to_string_lossy().into_owned();
             if self.model.prefs.bundle.as_deref() != Some(&folder) {
@@ -103,5 +112,30 @@ mod tests {
         assert_eq!(lantern.model.system.uninstall, Uninstall::Removing);
         lantern.dismiss_uninstall();
         assert_eq!(lantern.model.system.uninstall, Uninstall::Removing, "can't dismiss while removing");
+    }
+
+    #[test]
+    fn package_managed_uninstall_is_refused_before_removing_user_data() {
+        let mut lantern = lantern();
+        lantern.model.system.package_managed = true;
+        lantern.uninstall();
+        assert!(
+            matches!(&lantern.model.system.uninstall, Uninstall::AppFailed { message } if message.contains("package manager")),
+            "{:?}",
+            lantern.model.system.uninstall
+        );
+        assert!(!lantern.windows.quitting());
+    }
+
+    #[test]
+    fn package_managed_install_skips_in_app_update_checks() {
+        let mut lantern = lantern();
+        lantern.model.system.package_managed = true;
+        lantern.model.prefs.automatic_updates = true;
+        lantern.check_updates();
+        assert!(!lantern.model.system.checking_updates);
+        assert!(lantern.model.toast.as_ref().is_some_and(|t| t.text.contains("package manager")));
+        lantern.upkeep_tick();
+        assert!(!lantern.model.system.checking_updates);
     }
 }

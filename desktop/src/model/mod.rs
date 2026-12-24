@@ -942,6 +942,8 @@ pub struct SystemState {
     pub notifications_allowed: Option<bool>,
     pub update: Option<UpdateInfo>,
     pub checking_updates: bool,
+    /// Installed by a Linux package manager (AUR, `.deb`, Flatpak): in-app updates and removal are disabled.
+    pub package_managed: bool,
     pub version: String,
     pub uninstall: Uninstall,
     /// Send Logs: the last report's outcome.

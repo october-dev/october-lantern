@@ -133,6 +133,7 @@ impl Lantern {
         let (prefs, turns) = load_state();
         let mut model = Model { caps: capabilities(), prefs, ..Default::default() };
         model.system.version = env!("CARGO_PKG_VERSION").into();
+        model.system.package_managed = !cfg!(test) && crate::os::package_managed();
         // Ask Lantern's saved conversations (never from tests).
         let conversations = (!cfg!(test)).then(assistant::conversations_path);
         model.assistant.conversations = conversations.as_deref().map(assistant::load_conversations).unwrap_or_default();
