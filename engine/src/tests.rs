@@ -2291,14 +2291,14 @@ fn aider_session_states_history_and_discovery() {
     assert_eq!(s.title.as_deref(), Some("fix the parser"));
     assert_eq!(s.last_message, None);
 
-    // Assistant reply with fenced `#### ` heading + cost blockquote -> Waiting + full reply kept.
+    // Assistant reply with fenced `#### ` heading after a blank line + cost blockquote -> Waiting + full reply kept.
     let waiting = format!(
-        "{working}\nFixed the parser in `lib.rs`.\n```md\n#### heading inside fence\n> quoted\n```\n\n> Tokens: 1.2k sent, 120 received.\nmultiline cost footer\n"
+        "{working}\nFixed the parser in `lib.rs`.\n```md\nintro\n\n#### heading inside fence\n\n> quoted\n```\n\n> Tokens: 1.2k sent, 120 received.\nmultiline cost footer\n"
     );
     fs::write(&path, &waiting).unwrap();
     let s = aider::parse(&path, 300);
     assert_eq!(s.state, Some(State::Waiting));
-    let expected_reply = "Fixed the parser in `lib.rs`.\n```md\n#### heading inside fence\n> quoted\n```";
+    let expected_reply = "Fixed the parser in `lib.rs`.\n```md\nintro\n\n#### heading inside fence\n\n> quoted\n```";
     assert_eq!(s.last_message.as_deref(), Some(expected_reply));
 
     // Automatic correction reply after `> Tokens:` banner is kept as the new last_message.

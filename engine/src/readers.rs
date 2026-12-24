@@ -1358,29 +1358,24 @@ pub mod aider {
             }
         };
 
-        for raw in session_body.lines() {
-            let line = raw.trim_end_matches('\r');
+        let raw_lines: Vec<&str> = session_body.lines().map(|l| l.trim_end_matches('\r')).collect();
+        for (idx, &line) in raw_lines.iter().enumerate() {
             let trimmed = line.trim_start();
             if let Some((ch, len)) = code_fence {
-                // An interrupted reply can leave a fence unclosed; Aider's `> ...` notice or a
-                // blank-line-separated `#### ` prompt ends the interrupted reply.
-                if prev_blank && (line.starts_with('>') || line.starts_with("#### ") || line == "####") {
+                if fence_close(trimmed, ch, len) {
                     code_fence = None;
-                } else {
-                    if fence_close(trimmed, ch, len) {
-                        code_fence = None;
-                    }
-                    agent_lines.push(line.to_string());
-                    prev_blank = line.trim().is_empty();
-                    continue;
                 }
+                agent_lines.push(line.to_string());
+                prev_blank = line.trim().is_empty();
+                continue;
             }
             if !in_local_command
                 && !in_tool_output
-                && let Some(open) = fence_open(trimmed)
+                && let Some((ch, len)) = fence_open(trimmed)
+                && raw_lines[idx + 1..].iter().any(|l| fence_close(l.trim_start(), ch, len))
             {
                 flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
-                code_fence = Some(open);
+                code_fence = Some((ch, len));
                 agent_lines.push(line.to_string());
                 prev_blank = false;
                 continue;
