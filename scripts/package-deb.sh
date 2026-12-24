@@ -63,7 +63,7 @@ done
 # Determine the Debian architecture from the bundled ELF binaries themselves, not the filename or host.
 elf_deb_arch() {
   local machine
-  machine="$(readelf -h "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p' | head -1)"
+  machine="$(LC_ALL=C readelf -h "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p' | head -1)"
   case "$machine" in
     *"X86-64"*)  echo amd64 ;;
     *"AArch64"*) echo arm64 ;;
@@ -104,7 +104,7 @@ install -m 644 "$UNPACK/october-lantern.png" \
 # Detect the highest GLIBC symbol version required by the bundled ELF binaries.
 MAX_GLIBC="$(
   for b in "${BINARIES[@]}"; do
-    readelf -V "$UNPACK/$b" 2>/dev/null || true
+    LC_ALL=C readelf -V "$UNPACK/$b" 2>/dev/null || true
   done | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true
 )"
 [[ -n "$MAX_GLIBC" ]] || { echo "Could not detect required GLIBC version from bundled binaries." >&2; exit 1; }
