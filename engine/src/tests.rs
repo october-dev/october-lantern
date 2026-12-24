@@ -2340,6 +2340,34 @@ fn an_unreadable_session_file_is_a_failed_read() {
 }
 
 #[test]
+fn daemon_backed_codex_hook_matches_by_session_id() {
+    let mut ev = hooks::codex_hook_event(&serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "thread-daemon-42",
+        "cwd": "/tmp/project",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"}
+    }))
+    .unwrap();
+    // Simulate a hook spawned by a shared daemon rather than the terminal client's process tree.
+    ev.ancestors = vec![99999];
+    let other = hooks::codex_hook_event(&serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "thread-other",
+        "cwd": "/tmp/project",
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"}
+    }))
+    .unwrap();
+    let transcript = crate::model::SessionStatus { session_id: Some("thread-daemon-42".into()), ..Default::default() };
+    let events = vec![other, ev];
+    let matched = scanner::match_codex_hook_by_session(&events, Kind::Codex, Some(&transcript)).unwrap();
+    assert_eq!(matched.session_id.as_deref(), Some("thread-daemon-42"));
+    assert_eq!(matched.question_kind, Some(QuestionKind::Permission));
+    assert!(scanner::match_codex_hook_by_session(&events, Kind::Claude, Some(&transcript)).is_none());
+}
+
+#[test]
 fn npm_errors_say_what_went_wrong_not_where_the_log_is() {
     let refused = "npm error code ECONNREFUSED\nnpm error FetchError: request to http://127.0.0.1:9/-/ping failed, reason: connect ECONNREFUSED 127.0.0.1:9\nnpm error     at x\nnpm error A complete log of this run can be found in: /x.log\n";
     assert_eq!(crate::harness::npm_reason(refused), "connect ECONNREFUSED 127.0.0.1:9");

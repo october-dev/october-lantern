@@ -254,6 +254,9 @@ impl Scanner {
             let hook = events.iter().filter(|e| e.source == kind.as_str()).filter(|e| e.ancestors.contains(&p.pid)).max_by_key(|e| e.at);
             let live_status = claude_live.get(&p.pid).filter(|_| kind == Kind::Claude);
             let (transcript, session_match) = self.transcript_status(p, kind, args, hook, live_status);
+            // Daemon-backed Codex runs hooks under the daemon's PID rather than the terminal
+            // client's, so fall back to matching Codex hooks by the session's thread id.
+            let hook = hook.or_else(|| match_codex_hook_by_session(&events, kind, transcript.as_ref()));
             let (mut status, source) = merge(hook, transcript);
             if let Some(l) = live_status {
                 apply_live(&mut status, source, l);
@@ -801,6 +804,18 @@ pub(crate) fn apply_live(status: &mut SessionStatus, source: StateSource, live: 
         }
         _ => {}
     }
+}
+
+pub(crate) fn match_codex_hook_by_session<'a>(
+    events: &'a [HookEvent],
+    kind: Kind,
+    transcript: Option<&SessionStatus>,
+) -> Option<&'a HookEvent> {
+    if kind != Kind::Codex {
+        return None;
+    }
+    let sid = transcript?.session_id.as_deref().filter(|s| !s.is_empty())?;
+    events.iter().filter(|e| e.source == "codex" && e.session_id.as_deref() == Some(sid)).max_by_key(|e| e.at)
 }
 
 /// A hook event is exact but only as fresh as the last event; the transcript may be newer.
