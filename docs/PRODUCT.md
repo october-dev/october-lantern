@@ -138,7 +138,7 @@ Say you have six sessions running in cmux: two Claude Code, two Codex, one OpenC
 | Agent | Detected | Working / your turn | Last message and chat | Notes |
 |---|---|---|---|---|
 | Claude Code | ✅ | ✅ | ✅ | With hooks: instant updates, exact session matching, and permission prompts (with the full command) answered from Lantern. Its own questions and plans are answered from Lantern with or without hooks |
-| Codex CLI | ✅ | ✅ | ✅ | With hooks: instant "finished" updates |
+| Codex CLI | ✅ | ✅ | ✅ | With hooks: instant "finished" updates and permission prompts (with the full command or edit) answered from Lantern |
 | OpenCode | ✅ | ✅ | ✅ | Reads OpenCode's local database |
 | Pi | ✅ | ✅ | ✅ | |
 | October harness (`october`) | ✅ | ✅ | ✅ | October's own agent, built on Pi. Built in: installed on first use when it isn't on your PATH, and the default agent when no other agent is signed in to your own plan |
@@ -172,7 +172,7 @@ Lantern is in **beta (v0.6.22)**.
 | Finds agents in any terminal | ✅ |
 | Working / your-turn status, last message, chat view | ✅ Claude Code, Codex, OpenCode, Pi, October harness, Gemini CLI, Goose, Grok, Muse |
 | Reply from Lantern | ✅ cmux, Terminal, iTerm2, tmux. Other terminals: copy and paste. |
-| Allow / Deny permission prompts | ✅ Claude Code with hooks on, in cmux, iTerm2 and tmux. The card shows the tool and the full command being approved. The key is only pressed if that prompt is still the one on screen. |
+| Allow / Deny permission prompts | ✅ Claude Code and Codex CLI with hooks on, in cmux, iTerm2 and tmux. The card shows the tool and the full command being approved. The key is only pressed if that prompt is still the one on screen. |
 | Cards: an agent Lantern started asks you a question or hands you a step, shows its progress and its result | ✅ Claude Code, Codex and October started from Lantern (with or without October Bus and Cua Driver). An answer goes only to a question the agent is still waiting on (up to 25 minutes); otherwise the card says it closed, and nothing is typed in later. Proven end to end with Claude Code and Codex on macOS; October's own model turn and Windows/Linux not yet. |
 | Jump to the agent's exact tab | ✅ cmux, Terminal, iTerm2, tmux |
 | Notifications | ✅ Optional |
