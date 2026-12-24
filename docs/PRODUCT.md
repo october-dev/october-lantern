@@ -146,7 +146,8 @@ Say you have six sessions running in cmux: two Claude Code, two Codex, one OpenC
 | Muse (Meta) | ✅ | ✅ | ✅ | Exact session matching. When Muse asks to approve a tool, the card shows what it wants; answer in its terminal |
 | Goose | ✅ | ✅ | ✅ | Reads Goose's sessions database. Approval prompts show as Working; answer them in Goose's terminal. Stop isn't offered for Goose: Escape doesn't stop it, so cancel its turn with Ctrl+C in its terminal |
 | Grok | ✅ | ✅ | ✅ | Reads Grok's session files. Taking back a prompt with Ctrl+C before Grok starts responding can leave the card on *Working* until a later turn ends. Stop isn't offered for Grok: Escape doesn't stop it, so cancel its turn with Ctrl+C in its terminal |
-| Cursor Agent, Qwen Code, Aider, Amp, GitHub Copilot CLI, Kimi, Droid, Crush, Auggie | ✅ | — | — | Shown as *Running*; you can still reply and jump to them |
+| Aider | ✅ | ✅ | ✅ | Reads `.aider.chat.history.md` (or `--chat-history-file`) |
+| Cursor Agent, Qwen Code, Amp, GitHub Copilot CLI, Kimi, Droid, Crush, Auggie | ✅ | — | — | Shown as *Running*; you can still reply and jump to them |
 
 Headless runs (for example `claude -p` or `codex exec` in a script) are ignored on purpose, because there's no one to answer them.
 
@@ -170,7 +171,7 @@ Lantern is in **beta (v0.6.22)**.
 | macOS app (macOS 14+, Apple silicon and Intel), signed and notarized | ✅ |
 | Automatic updates | ✅ |
 | Finds agents in any terminal | ✅ |
-| Working / your-turn status, last message, chat view | ✅ Claude Code, Codex, OpenCode, Pi, October harness, Gemini CLI, Goose, Grok, Muse |
+| Working / your-turn status, last message, chat view | ✅ Claude Code, Codex, OpenCode, Pi, October harness, Gemini CLI, Goose, Grok, Aider, Muse |
 | Reply from Lantern | ✅ cmux, Terminal, iTerm2, tmux. Other terminals: copy and paste. |
 | Allow / Deny permission prompts | ✅ Claude Code with hooks on, in cmux, iTerm2 and tmux. The card shows the tool and the full command being approved. The key is only pressed if that prompt is still the one on screen. |
 | Cards: an agent Lantern started asks you a question or hands you a step, shows its progress and its result | ✅ Claude Code, Codex and October started from Lantern (with or without October Bus and Cua Driver). An answer goes only to a question the agent is still waiting on (up to 25 minutes); otherwise the card says it closed, and nothing is typed in later. Proven end to end with Claude Code and Codex on macOS; October's own model turn and Windows/Linux not yet. |

@@ -2257,6 +2257,74 @@ fn an_unreadable_session_file_is_a_failed_read() {
     assert!(crate::readers::pi::history(&dir.join("missing.jsonl")).is_none());
     assert!(crate::readers::gemini::history(&dir.join("missing.jsonl")).is_none());
     assert!(crate::readers::grok::history(&dir.join("missing.jsonl")).is_none());
+    assert!(crate::readers::aider::history(&dir.join("missing.md")).is_none());
+}
+
+#[test]
+fn aider_session_states_history_and_discovery() {
+    use crate::readers::aider;
+    let dir = temp_dir("aider");
+    let sub = dir.join("src");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::create_dir_all(&sub).unwrap();
+    let path = dir.join(".aider.chat.history.md");
+
+    // Header only -> Idle.
+    let header = "# aider chat started at 2026-12-25 00:30:00\n\n> Aider v0.82.0\n";
+    fs::write(&path, header).unwrap();
+    let s = aider::parse(&path, 100);
+    assert_eq!(s.state, Some(State::Idle));
+    assert_eq!(s.session_id.as_deref(), Some("aider-2026-12-25-00-30-00"));
+
+    // User prompt -> Working + title.
+    let working = format!("{header}\n#### fix the parser  \n#### second line\n");
+    fs::write(&path, &working).unwrap();
+    let s = aider::parse(&path, 200);
+    assert_eq!(s.state, Some(State::Working));
+    assert_eq!(s.title.as_deref(), Some("fix the parser"));
+    assert_eq!(s.last_message, None);
+
+    // Assistant reply + cost blockquote -> Waiting + last_message.
+    let waiting = format!("{working}\nFixed the parser in `lib.rs`.\n\n> Tokens: 1.2k sent, 120 received.\n");
+    fs::write(&path, &waiting).unwrap();
+    let s = aider::parse(&path, 300);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("Fixed the parser in `lib.rs`."));
+
+    // Local slash command does not leave Aider stuck on Working.
+    let slash = format!("{waiting}\n#### /add src/main.rs\n> Added src/main.rs to the chat\n");
+    fs::write(&path, &slash).unwrap();
+    let s = aider::parse(&path, 350);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("Fixed the parser in `lib.rs`."));
+
+    // `/ask <prompt>` starts a new LLM turn -> Working.
+    let ask = format!("{slash}\n#### /ask how does auth work?\n");
+    fs::write(&path, &ask).unwrap();
+    assert_eq!(aider::parse(&path, 400).state, Some(State::Working));
+
+    // History returns user/agent turns without blockquote tool banners.
+    let chat = aider::history(&path).unwrap();
+    assert_eq!(chat.messages.len(), 4);
+    assert_eq!(chat.messages[0].text, "fix the parser\nsecond line");
+    assert_eq!(chat.messages[1].text, "Fixed the parser in `lib.rs`.");
+    assert_eq!(chat.messages[2].text, "/add src/main.rs");
+    assert_eq!(chat.messages[3].text, "/ask how does auth work?");
+
+    // Session file discovery: git root from subdir (guessed) and explicit `--chat-history-file` (exact).
+    assert_eq!(aider::session_file(&sub, 0, &[]), Some((path.canonicalize().unwrap(), false)));
+    let custom = dir.join("custom.md");
+    fs::write(&custom, header).unwrap();
+    assert_eq!(
+        aider::session_file(&sub, 0, &["--chat-history-file".into(), custom.to_string_lossy().into_owned()]),
+        Some((custom.clone(), true))
+    );
+
+    // Interactive aider is classified; headless `-m` / `--message` runs are excluded.
+    assert_eq!(scanner::classify(&proc(&["aider"])), Some(Kind::Aider));
+    assert_eq!(scanner::classify(&proc(&["python3", "/usr/local/bin/aider", "--model", "sonnet"])), Some(Kind::Aider));
+    assert_eq!(scanner::classify(&proc(&["aider", "-m", "fix tests"])), None);
+    assert_eq!(scanner::classify(&proc(&["aider", "--message=fix tests"])), None);
 }
 
 #[test]

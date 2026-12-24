@@ -1,5 +1,5 @@
-//! Session readers for OpenCode, Pi (and the October harness, a Pi fork), Gemini CLI, Goose, Grok
-//! and Muse. Like the Claude Code and Codex readers, these only read the agents' own files.
+//! Session readers for OpenCode, Pi (and the October harness, a Pi fork), Gemini CLI, Goose, Grok,
+//! Aider and Muse. Like the Claude Code and Codex readers, these only read the agents' own files.
 //!
 //! None of these keeps its session file open, so a running process is matched to its session by
 //! working directory and start time.
@@ -1214,6 +1214,190 @@ pub mod muse {
                     }
                 }
                 _ => {}
+            }
+        }
+        Some(Chat { messages: keep_recent(out), whole })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Aider: `.aider.chat.history.md` in the git root or working folder (or `--chat-history-file`).
+// Each session starts with `# aider chat started at YYYY-MM-DD HH:MM:SS`. User prompts are written
+// as `#### ...` lines before calling the LLM; Aider's own tool/info notices are blockquotes
+// (`> ...`); assistant replies are plain markdown blocks written when the LLM finishes.
+
+pub mod aider {
+    use super::*;
+
+    const HEADER_PREFIX: &str = "# aider chat started at ";
+
+    fn explicit_history_file(cwd: &Path, args: &[String]) -> Option<PathBuf> {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let value =
+                if arg == "--chat-history-file" { iter.next().map(String::as_str) } else { arg.strip_prefix("--chat-history-file=") };
+            if let Some(raw) = value.filter(|v| !v.is_empty()) {
+                let p = PathBuf::from(raw);
+                return Some(if p.is_absolute() { p } else { cwd.join(p) });
+            }
+        }
+        None
+    }
+
+    fn default_history_file(cwd: &Path) -> Option<PathBuf> {
+        let resolved = resolved(cwd);
+        let direct = resolved.join(".aider.chat.history.md");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        for dir in resolved.ancestors().skip(1) {
+            if dir.join(".git").exists() {
+                let candidate = dir.join(".aider.chat.history.md");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                break;
+            }
+        }
+        None
+    }
+
+    /// Returns `(path, exact)` when a history file exists and has been modified since the process
+    /// started (with a 60s clock-skew grace window, or any file when `started_secs == 0`).
+    pub fn session_file(cwd: &Path, started_secs: u64, args: &[String]) -> Option<(PathBuf, bool)> {
+        let (path, exact) = match explicit_history_file(cwd, args) {
+            Some(p) if p.is_file() => (p, true),
+            Some(_) => return None,
+            None => (default_history_file(cwd)?, false),
+        };
+        let min_ms = started_secs.saturating_sub(60) * 1000;
+        if started_secs == 0 || mtime_ms(&path).is_some_and(|m| m >= min_ms) { Some((path, exact)) } else { None }
+    }
+
+    fn current_session(text: &str) -> (Option<String>, &str) {
+        let needle = format!("\n{HEADER_PREFIX}");
+        let start = text.rfind(&needle).map(|i| i + 1).or_else(|| text.starts_with(HEADER_PREFIX).then_some(0));
+        let Some(pos) = start else { return (None, text) };
+        let slice = &text[pos..];
+        let first_line = slice.lines().next().unwrap_or("");
+        let stamp = first_line.strip_prefix(HEADER_PREFIX).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let body = slice.split_once('\n').map_or("", |(_, rest)| rest);
+        (stamp, body)
+    }
+
+    /// Local slash commands (`/add`, `/tokens`, `/clear`, …) don't invoke the LLM and never write
+    /// an `ai_output` block. Only `/ask`, `/code`, and `/architect` with a prompt start a turn.
+    fn starts_llm_turn(user_text: &str) -> bool {
+        let trimmed = user_text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if !trimmed.starts_with('/') {
+            return true;
+        }
+        ["/ask ", "/code ", "/architect "].iter().any(|p| trimmed.starts_with(p))
+    }
+
+    enum Block {
+        User(String),
+        Agent(String),
+    }
+
+    fn parse_blocks(session_body: &str) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        let mut user_lines: Vec<String> = Vec::new();
+        let mut agent_lines: Vec<String> = Vec::new();
+
+        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>| {
+            if !lines.is_empty() {
+                let text = lines.join("\n").trim().to_string();
+                lines.clear();
+                if !text.is_empty() {
+                    blocks.push(Block::User(text));
+                }
+            }
+        };
+        let flush_agent = |blocks: &mut Vec<Block>, lines: &mut Vec<String>| {
+            if !lines.is_empty() {
+                let text = lines.join("\n").trim().to_string();
+                lines.clear();
+                if !text.is_empty() {
+                    blocks.push(Block::Agent(text));
+                }
+            }
+        };
+
+        for raw in session_body.lines() {
+            let line = raw.trim_end_matches('\r');
+            if let Some(rest) = line.strip_prefix("#### ") {
+                flush_agent(&mut blocks, &mut agent_lines);
+                let cleaned = rest.strip_suffix("  ").unwrap_or(rest);
+                user_lines.push(cleaned.to_string());
+            } else if line == "####" {
+                flush_agent(&mut blocks, &mut agent_lines);
+                user_lines.push(String::new());
+            } else if line.starts_with('>') {
+                flush_user(&mut blocks, &mut user_lines);
+                flush_agent(&mut blocks, &mut agent_lines);
+            } else if line.trim().is_empty() {
+                flush_user(&mut blocks, &mut user_lines);
+                if !agent_lines.is_empty() {
+                    agent_lines.push(String::new());
+                }
+            } else {
+                flush_user(&mut blocks, &mut user_lines);
+                agent_lines.push(line.to_string());
+            }
+        }
+        flush_user(&mut blocks, &mut user_lines);
+        flush_agent(&mut blocks, &mut agent_lines);
+        blocks
+    }
+
+    pub fn parse(path: &Path, mtime: u64) -> SessionStatus {
+        let mut status = SessionStatus { since: Some(mtime), ..Default::default() };
+        let Some(tail) = read_range(path, true, TAIL_BYTES) else { return status };
+        let (stamp, body) = current_session(&tail);
+        if let Some(s) = stamp {
+            status.session_id = Some(format!("aider-{}", s.replace([' ', ':'], "-")));
+        }
+        let mut state = State::Idle;
+        let mut last_message: Option<String> = None;
+        for block in parse_blocks(body) {
+            match block {
+                Block::User(text) => {
+                    if status.title.is_none() && starts_llm_turn(&text) {
+                        let first = text.lines().next().unwrap_or(&text);
+                        status.title = Some(truncate(first, 80));
+                    }
+                    if starts_llm_turn(&text) {
+                        state = State::Working;
+                        last_message = None;
+                    }
+                }
+                Block::Agent(text) => {
+                    state = State::Waiting;
+                    last_message = Some(truncate(&text, MESSAGE_CHARS));
+                }
+            }
+        }
+        status.state = Some(state);
+        if state == State::Waiting {
+            status.last_message = last_message;
+        }
+        status
+    }
+
+    pub fn history(path: &Path) -> Option<Chat> {
+        let meta_len = fs::metadata(path).ok()?.len();
+        let tail = read_range(path, true, crate::history::TAIL_BYTES)?;
+        let whole = meta_len <= crate::history::TAIL_BYTES;
+        let (_, body) = current_session(&tail);
+        let mut out = Vec::new();
+        for (i, block) in parse_blocks(body).into_iter().enumerate() {
+            match block {
+                Block::User(text) => push(&mut out, Role::User, &text, None, Some(format!("aider-{i}"))),
+                Block::Agent(text) => push(&mut out, Role::Agent, &text, None, Some(format!("aider-{i}"))),
             }
         }
         Some(Chat { messages: keep_recent(out), whole })

@@ -23,6 +23,8 @@ pub struct Scanner {
     claude_paths: HashMap<u32, (PathBuf, bool)>,
     /// Codex rollouts found without the process's open files (Windows): path, and whether exact.
     codex_paths: HashMap<u32, (PathBuf, bool)>,
+    /// Aider `.aider.chat.history.md` path per live process, so history matches `--chat-history-file`.
+    aider_paths: HashMap<u32, PathBuf>,
     /// Handle numbers stay with an agent for its whole life; a new agent takes the lowest free one.
     handles: HashMap<u32, (Kind, usize)>,
     opencode_cache: HashMap<u32, ((u64, u64), SessionStatus)>,
@@ -54,9 +56,13 @@ fn is_helper(kind: Kind, args: &[String]) -> bool {
         Kind::Claude => (&["daemon", "mcp"], &["--bg-pty-host", "--bg-spare", "--chrome-native-host", "-p", "--print"]),
         Kind::Codex => (&["exec", "e", "mcp", "mcp-server", "app-server", "login", "logout", "proto"], &[]),
         Kind::Opencode => (&["serve", "run", "mcp"], &[]),
+        Kind::Aider => (&[], &["-m", "--message", "--message-file"]),
         _ => (&["mcp", "serve", "exec", "run", "login"], &["-p", "--print", "--prompt"]),
     };
-    args.first().is_some_and(|a| subcommands.contains(&a.as_str())) || args.iter().any(|a| flags.contains(&a.as_str()))
+    args.first().is_some_and(|a| subcommands.contains(&a.as_str()))
+        || args.iter().any(|a| {
+            flags.contains(&a.as_str()) || (kind == Kind::Aider && (a.starts_with("--message=") || a.starts_with("--message-file=")))
+        })
 }
 
 const INTERPRETERS: [&str; 5] = ["node", "bun", "deno", "python", "uv"];
@@ -190,6 +196,7 @@ impl Scanner {
             transcripts: Transcripts::default(),
             claude_paths: HashMap::new(),
             codex_paths: HashMap::new(),
+            aider_paths: HashMap::new(),
             handles: HashMap::new(),
             opencode_cache: HashMap::new(),
             goose_cache: HashMap::new(),
@@ -238,6 +245,7 @@ impl Scanner {
         self.transcripts.forget_pids(&[live.clone(), children].concat());
         self.claude_paths.retain(|pid, _| live.contains(pid));
         self.codex_paths.retain(|pid, _| live.contains(pid));
+        self.aider_paths.retain(|pid, _| live.contains(pid));
         self.handles.retain(|pid, (kind, _)| agents.iter().any(|(p, k)| p.pid == *pid && k == kind));
         self.opencode_cache.retain(|pid, _| live.contains(pid));
         self.goose_cache.retain(|pid, _| live.contains(pid));
@@ -491,6 +499,7 @@ impl Scanner {
                     .or_else(|| self.codex_paths.get(&agent.pid).map(|(p, _)| p.clone()))
                     .map(|p| (Kind::Codex, p)),
                 Kind::Muse => self.transcripts.muse_path_for_pid(agent.pid).map(|p| (Kind::Muse, p)),
+                Kind::Aider => self.aider_paths.get(&agent.pid).cloned().map(|p| (Kind::Aider, p)),
                 Kind::Pi | Kind::October | Kind::Gemini | Kind::Grok => {
                     let (cwd, start) = self.started.get(&agent.pid)?;
                     let path = if agent.kind == Kind::Gemini {
@@ -560,6 +569,7 @@ impl Scanner {
             Kind::Pi | Kind::October => crate::readers::pi::history(&path),
             Kind::Gemini => crate::readers::gemini::history(&path),
             Kind::Grok => crate::readers::grok::history(&path),
+            Kind::Aider => crate::readers::aider::history(&path),
             Kind::Muse => crate::readers::muse::history(&path),
             _ => crate::history::claude(&path),
         };
@@ -699,6 +709,20 @@ impl Scanner {
                 match crate::readers::grok::session_file(cwd, p.start_time) {
                     Some(path) => found(self.transcripts.cached(&path, crate::readers::grok::parse), SessionMatch::Guessed),
                     None => (Some(idle()), SessionMatch::None),
+                }
+            }
+            Kind::Aider => {
+                let Some(cwd) = p.cwd.as_deref() else { return (None, SessionMatch::None) };
+                match crate::readers::aider::session_file(cwd, p.start_time, args) {
+                    Some((path, exact)) => {
+                        self.aider_paths.insert(p.pid, path.clone());
+                        let m = if exact { SessionMatch::Exact } else { SessionMatch::Guessed };
+                        found(self.transcripts.cached(&path, crate::readers::aider::parse), m)
+                    }
+                    None => {
+                        self.aider_paths.remove(&p.pid);
+                        (Some(idle()), SessionMatch::None)
+                    }
                 }
             }
             Kind::Opencode => {
