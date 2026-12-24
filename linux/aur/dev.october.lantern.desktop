@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=October Lantern
+Comment=Stay close to your agents
+Exec=/usr/bin/october-lantern
+Icon=dev.october.lantern
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=dev.october.lantern

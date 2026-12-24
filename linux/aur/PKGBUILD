@@ -1,0 +1,55 @@
+# Maintainer: October Lantern contributors <https://github.com/october-dev/october-lantern>
+
+pkgname=october-lantern-bin
+pkgver=0.6.22
+pkgrel=1
+pkgdesc="A little light that glows when an AI coding agent needs you"
+arch=('x86_64')
+url="https://lantern.october.dev"
+license=('Apache-2.0')
+depends=(
+  'glibc'
+  'hicolor-icon-theme'
+  'libglvnd'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon-x11'
+  'libxrandr'
+  'tmux'
+)
+provides=('october-lantern')
+conflicts=('october-lantern')
+options=('!strip' '!debug')
+source=('dev.october.lantern.desktop')
+source_x86_64=(
+  "October-Lantern-linux-${CARCH}-${pkgver}.tar.gz::https://github.com/harshsaver/october-lantern-releases/releases/download/v${pkgver}/October-Lantern-linux-${CARCH}.tar.gz"
+)
+sha256sums=('c086f0cab3f5123d4872d7f0b598b5563f7c883dcd1be150d9f76a1d33322d9f')
+sha256sums_x86_64=('c73f462486f1fa8e5aeebde11740e6267befc52c88bfb9024d172eeac7b32904')
+
+package() {
+  local bundle="${pkgdir}/usr/lib/october-lantern"
+  install -dm755 "${bundle}"
+
+  install -Dm755 "${srcdir}/october-lantern" "${bundle}/october-lantern"
+  install -Dm755 "${srcdir}/lantern-engine" "${bundle}/lantern-engine"
+  install -Dm755 "${srcdir}/october-bus" "${bundle}/october-bus"
+  install -Dm644 "${srcdir}/october-lantern.png" "${bundle}/october-lantern.png"
+  install -Dm644 "${srcdir}/LICENSE" "${bundle}/LICENSE"
+  install -Dm644 "${srcdir}/OCTOBER-BUS-LICENSE" "${bundle}/OCTOBER-BUS-LICENSE"
+  install -Dm644 "${srcdir}/OCTOBER-BUS-COMMIT" "${bundle}/OCTOBER-BUS-COMMIT"
+  install -Dm644 "${srcdir}/lantern-gnome-extension.zip" "${bundle}/lantern-gnome-extension.zip"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -s /usr/lib/october-lantern/october-lantern "${pkgdir}/usr/bin/october-lantern"
+
+  install -Dm644 "${srcdir}/dev.october.lantern.desktop" \
+    "${pkgdir}/usr/share/applications/dev.october.lantern.desktop"
+  install -Dm644 "${srcdir}/october-lantern.png" \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/dev.october.lantern.png"
+
+  install -Dm644 "${srcdir}/LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${srcdir}/OCTOBER-BUS-LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/OCTOBER-BUS-LICENSE"
+}

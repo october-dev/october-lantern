@@ -123,6 +123,65 @@ October.Lantern`) and confirm that `winget list October.Lantern` matches the ins
 `winget upgrade --all` leaves Lantern out. The local-manifest test above can't check source
 tracking.
 
+## 5. AUR (after the Linux bundle is published)
+
+`linux/aur/` holds the reviewed AUR package files (`PKGBUILD`, `.SRCINFO` and
+`dev.october.lantern.desktop`) for `october-lantern-bin`. It is the copy we check and test here;
+Arch users get it once the same files are pushed to the AUR git repository
+(`ssh://aur@aur.archlinux.org/october-lantern-bin.git`), which is a separate step. The package
+installs directly from the published `October-Lantern-linux-x86_64.tar.gz` release bundle (it does
+not rebuild from source) and can only be updated after that release is published and its SHA-256 is
+known.
+
+**In-app updater note.** Lantern's own updater currently writes new releases into
+`~/.local/share/october-lantern/releases/<version>/` and rewrites
+`~/.local/share/applications/dev.october.lantern.desktop`, which shadows the package-managed
+`/usr/share/applications/dev.october.lantern.desktop` without touching `/usr/lib/october-lantern/`.
+Until a package-managed switch disables the in-app updater (tracked on #19), AUR users should update
+through their AUR helper rather than the in-app updater.
+
+### Review the metadata against its sources
+
+| PKGBUILD field | Must match |
+|---|---|
+| `pkgver` | `engine/Cargo.toml` of the released commit |
+| `source_x86_64` | the release's versioned asset (`.../releases/download/v${pkgver}/October-Lantern-linux-${CARCH}.tar.gz`), renamed locally with `${pkgver}` so shared `SRCDEST` caches don't collide |
+| `sha256sums_x86_64` | the release's `October-Lantern-linux-x86_64.tar.gz.sha256` |
+| `sha256sums` | `sha256sum linux/aur/dev.october.lantern.desktop` |
+| `license` | `LICENSE` and `OCTOBER-BUS-LICENSE` (`Apache-2.0`) |
+| `depends` | `glibc`, `hicolor-icon-theme`, `libglvnd`, `libxcursor`, `libxi`, `libxkbcommon-x11`, `libxrandr` (needed by `winit`/`eframe` on X11/XWayland), and `tmux` (used to start sessions) |
+| `.SRCINFO` | regenerated with `makepkg --printsrcinfo > .SRCINFO` after any `PKGBUILD` edit |
+
+### Validate and test on Arch Linux
+
+On a clean Arch Linux machine or container (`archlinux:latest` with `base-devel`, `namcap` and
+`desktop-file-utils`), build as a non-root user and install:
+
+```sh
+makepkg --printsrcinfo > .SRCINFO
+makepkg -s --noconfirm
+namcap PKGBUILD
+namcap october-lantern-bin-*.pkg.tar.zst
+sudo pacman -U --noconfirm october-lantern-bin-*.pkg.tar.zst
+desktop-file-validate /usr/share/applications/dev.october.lantern.desktop
+/usr/bin/october-lantern --check-sidecar
+```
+
+Confirm the pill, tray icon and New Session work on a desktop (or run `scripts/smoke-linux.py`
+against `/usr/lib/october-lantern/lantern-engine` and launch `/usr/bin/october-lantern` under Xvfb
+for a headless check), then verify clean removal:
+
+```sh
+sudo pacman -Rns --noconfirm october-lantern-bin
+```
+
+### Publish, and later versions
+
+Push the reviewed `PKGBUILD`, `.SRCINFO` and `dev.october.lantern.desktop` to
+`ssh://aur@aur.archlinux.org/october-lantern-bin.git`. For each later release, bump `pkgver`, reset
+`pkgrel=1`, update `sha256sums_x86_64` from the release's `.sha256`, regenerate `.SRCINFO` with
+`makepkg --printsrcinfo > .SRCINFO`, and rerun the build and install checks above before pushing.
+
 ## Windows code signing (Azure Artifact Signing)
 
 Unsigned builds make Windows show "Windows protected your PC", so `publish-desktop.sh` refuses
