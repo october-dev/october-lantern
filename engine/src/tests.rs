@@ -2335,6 +2335,24 @@ fn aider_session_states_history_and_discovery() {
     assert_eq!(scanner::classify(&proc(&["python3", "/usr/local/bin/aider", "--model", "sonnet"])), Some(Kind::Aider));
     assert_eq!(scanner::classify(&proc(&["aider", "-m", "fix tests"])), None);
     assert_eq!(scanner::classify(&proc(&["aider", "--message=fix tests"])), None);
+
+    // Two guessed Aider processes in different subdirs sharing the same root log become Ambiguous.
+    let mut a1 = agent_for(10, 1, Some("ttys001"));
+    a1.kind = Kind::Aider;
+    a1.cwd = Some("/repo/a".into());
+    a1.session_match = crate::model::SessionMatch::Guessed;
+    a1.state = State::Waiting;
+    a1.last_message = Some("hi".into());
+    let mut a2 = a1.clone();
+    a2.pid = 20;
+    a2.cwd = Some("/repo/b".into());
+    let mut agents = vec![a1, a2];
+    let paths = std::collections::HashMap::from([(10, path.clone()), (20, path.clone())]);
+    scanner::hide_ambiguous_aider(&mut agents, &paths);
+    assert_eq!(agents[0].session_match, crate::model::SessionMatch::Ambiguous);
+    assert_eq!(agents[0].state, State::Unknown);
+    assert_eq!(agents[0].last_message, None);
+    assert_eq!(agents[1].session_match, crate::model::SessionMatch::Ambiguous);
 }
 
 #[test]

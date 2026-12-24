@@ -366,6 +366,7 @@ impl Scanner {
         self.app_handles.retain(|id, _| ids.contains(id));
         self.transcripts.prune_stale();
         hide_ambiguous(&mut out);
+        hide_ambiguous_aider(&mut out, &self.aider_paths);
         out
     }
 
@@ -762,6 +763,35 @@ impl Scanner {
                 (Some(status), m)
             }
             _ => (None, SessionMatch::None),
+        }
+    }
+}
+
+/// Two guessed Aider processes in different subdirectories of the same repository share one root
+/// `.aider.chat.history.md`, so mark them ambiguous just like same-folder guesses.
+pub(crate) fn hide_ambiguous_aider(agents: &mut [Agent], paths: &HashMap<u32, PathBuf>) {
+    let mut shared: HashMap<&PathBuf, usize> = HashMap::new();
+    for a in agents.iter().filter(|a| a.kind == Kind::Aider && a.session_match == SessionMatch::Guessed) {
+        if let Some(path) = paths.get(&a.pid) {
+            *shared.entry(path).or_default() += 1;
+        }
+    }
+    for a in agents.iter_mut() {
+        let crowded = a.kind == Kind::Aider
+            && a.session_match == SessionMatch::Guessed
+            && paths.get(&a.pid).is_some_and(|p| shared.get(p).copied().unwrap_or(0) > 1);
+        if crowded {
+            a.session_match = SessionMatch::Ambiguous;
+            a.state = State::Unknown;
+            a.state_since = None;
+            a.last_message = None;
+            a.question = None;
+            a.question_kind = None;
+            a.question_detail = None;
+            a.prompt_id = None;
+            a.choices = None;
+            a.title = None;
+            a.session_id = None;
         }
     }
 }
