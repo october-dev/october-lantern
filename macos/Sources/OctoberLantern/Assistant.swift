@@ -392,7 +392,7 @@ final class Assistant: ObservableObject {
     }
 
     /// What Stop would stop: Lantern's own answer while it comes in, else the conversation's agent
-    /// while it works — except Grok and Goose, which Escape doesn't stop.
+    /// while it works — except Grok, Goose and Copilot, which Escape doesn't stop.
     var stoppable: Bool {
         if asking { return true }
         guard let agent = activeAgent, agent.state == .working else { return false }
@@ -400,9 +400,8 @@ final class Assistant: ObservableObject {
     }
 
     /// Stop: Lantern's answer ends where it is; a working agent gets Escape and stays open for
-    /// what you say next. Never a Grok or Goose: Escape doesn't stop them, so Lantern won't claim it did.
-    /// Copilot has no reliable interrupt through Lantern (one Escape only clears its input), so Stop
-    /// sends nothing there and points at its terminal instead.
+    /// what you say next. Never Grok, Goose or Copilot: Escape doesn't stop them, so Lantern won't
+    /// claim it did.
     func stop() {
         if asking {
             task?.cancel()
@@ -412,11 +411,7 @@ final class Assistant: ObservableObject {
                 turns[i].answer += turns[i].answer.isEmpty ? "Stopped." : "\n\n(Stopped.)"
             }
         } else if let agent = activeAgent, agent.state == .working, agent.stoppable {
-            if agent.kind == .copilot {
-                model?.stopInTerminal(agent)
-            } else {
-                model?.interrupt(agent)
-            }
+            model?.interrupt(agent)
         }
     }
 
@@ -1800,12 +1795,10 @@ struct AskBox: View {
         assistant.stoppable && assistant.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && assistant.attachments.isEmpty
     }
 
-    /// What the Stop button does: Lantern's own answer, a working agent, or — for Copilot,
-    /// which Lantern can't interrupt — its terminal.
+    /// What the Stop button does: Lantern's own answer, or a working agent.
     private var stopHelp: String {
         if assistant.asking { return "Stop Lantern's answer" }
         guard let agent = assistant.activeAgent else { return "Stop the agent" }
-        if agent.kind == .copilot { return "Stop @\(agent.handle) in its terminal" }
         return "Stop @\(agent.handle)"
     }
 

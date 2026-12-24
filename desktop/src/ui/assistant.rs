@@ -748,9 +748,6 @@ fn ask_box(ui: &mut Ui, cx: &mut Ctx) {
                             );
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Stop"));
                             let help = match agent {
-                                Some(a) if !cx.model.assistant.asking && a.kind.as_str() == AgentKind::COPILOT => {
-                                    format!("Stop @{} in its terminal", a.handle)
-                                }
                                 Some(a) if !cx.model.assistant.asking => format!("Stop @{}", a.handle),
                                 _ => "Stop Lantern's answer".to_string(),
                             };
@@ -1253,9 +1250,12 @@ mod tests {
             let update = output.platform_output.accesskit_update.expect("egui emits an accessibility tree when enabled");
             update.nodes.iter().filter_map(|(_, node)| node.label().map(str::to_string)).collect()
         };
-        let names = labels(&ctx, model, inputs, &mut view);
-        assert!(names.iter().any(|l| l == "Ask"), "Send stays for a working Grok: {names:?}");
-        assert!(!names.iter().any(|l| l == "Stop"), "no Stop for a working Grok: {names:?}");
+        for kind in ["grok", "goose", "copilot"] {
+            model.agents[0].kind = AgentKind::new(kind);
+            let names = labels(&ctx, model, inputs, &mut view);
+            assert!(names.iter().any(|l| l == "Ask"), "Send stays for a working {kind}: {names:?}");
+            assert!(!names.iter().any(|l| l == "Stop"), "no Stop for a working {kind}: {names:?}");
+        }
         model.agents[0].kind = AgentKind::new("claude");
         let names = labels(&ctx, model, inputs, &mut view);
         assert!(names.iter().any(|l| l == "Stop"), "a working Claude still gets Stop: {names:?}");

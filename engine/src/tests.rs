@@ -2434,6 +2434,159 @@ fn copilot_matches_by_in_use_marker_then_folder() {
     assert_eq!(copilot::session_file_in(&dir.join("missing"), &cwd, 0), None);
 }
 
+#[test]
+fn copilot_scanner_and_history_keep_each_conversation_with_its_owner() {
+    use crate::model::SessionMatch;
+    let dir = temp_dir("copilot-ownership");
+    let cwd = dir.join("proj");
+    fs::create_dir_all(&cwd).unwrap();
+    let home_str = dir.to_string_lossy().into_owned();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let started = now.saturating_sub(60);
+
+    let live = copilot_session(&dir, "live", &format!("id: live\ncwd: {}\n", cwd.display()));
+    fs::write(
+        &live,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            copilot_ev(0, "session.start", serde_json::json!({"sessionId": "live"})),
+            copilot_ev(1, "user.message", serde_json::json!({"content": "hello live"})),
+            copilot_ev(2, "assistant.message", serde_json::json!({"content": "reply from live"})),
+            copilot_ev(3, "assistant.turn_end", serde_json::json!({})),
+        ),
+    )
+    .unwrap();
+    fs::write(live.parent().unwrap().join("inuse.4242.hold"), "").unwrap();
+
+    // PID 7777 has duplicate markers (cannot resolve exact); PID 8888 has no marker at all.
+    let bare = dir.join("session-state").join("bare");
+    fs::create_dir_all(&bare).unwrap();
+    fs::write(live.parent().unwrap().join("inuse.7777.hold"), "").unwrap();
+    fs::write(bare.join("inuse.7777.hold"), "").unwrap();
+
+    let scan_copilot = |s: &mut scanner::Scanner, pids: &[u32]| -> Vec<Agent> {
+        let inputs: Vec<_> = pids
+            .iter()
+            .map(|&pid| scanner::CopilotScanInput { pid, child: None, cwd: Some(&cwd), start_time: started, copilot_home: Some(&home_str) })
+            .collect();
+        s.resolve_copilot_matches(&inputs);
+        let mut out: Vec<Agent> = pids
+            .iter()
+            .map(|&pid| {
+                let (status, session_match) = s.copilot_status(pid, Some(&cwd));
+                let status = status.unwrap_or_default();
+                let mut a = agent_for(pid, started, None);
+                a.id = format!("copilot:{pid}:{started}");
+                a.kind = Kind::Copilot;
+                a.cwd = Some(cwd.to_string_lossy().into_owned());
+                a.state = status.state.unwrap_or(State::Unknown);
+                a.last_message = status.last_message;
+                a.session_id = status.session_id;
+                a.session_match = session_match;
+                a
+            })
+            .collect();
+        scanner::hide_ambiguous(&mut out);
+        out
+    };
+
+    // Exact owner + second process with duplicate or missing markers, in EITHER scan order:
+    // only the exact owner shows `live`; the second process is withheld as ambiguous.
+    for other_pid in [7777, 8888] {
+        for order in [[4242, other_pid], [other_pid, 4242]] {
+            let mut s = scanner::Scanner::new();
+            let agents = scan_copilot(&mut s, &order);
+            let owner = agents.iter().find(|a| a.pid == 4242).unwrap();
+            let other = agents.iter().find(|a| a.pid == other_pid).unwrap();
+            assert_eq!(owner.session_match, SessionMatch::Exact, "order {order:?}");
+            assert_eq!(owner.state, State::Waiting, "order {order:?}");
+            assert_eq!(owner.last_message.as_deref(), Some("reply from live"), "order {order:?}");
+            let h = s.history(owner).unwrap().unwrap();
+            assert_eq!(h.messages.len(), 2, "owner history should contain live conversation");
+
+            assert_eq!(other.session_match, SessionMatch::Ambiguous, "order {order:?}");
+            assert_eq!(other.state, State::Unknown, "order {order:?}");
+            assert_eq!(other.last_message, None, "order {order:?}");
+            assert!(s.history(other).is_none(), "ambiguous card must not show owner's history");
+        }
+    }
+
+    // Two distinct exact matches in the same folder both keep their own conversations.
+    let second = copilot_session(&dir, "second", &format!("id: second\ncwd: {}\n", cwd.display()));
+    fs::write(
+        &second,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            copilot_ev(0, "session.start", serde_json::json!({"sessionId": "second"})),
+            copilot_ev(1, "user.message", serde_json::json!({"content": "hello second"})),
+            copilot_ev(2, "assistant.message", serde_json::json!({"content": "reply from second"})),
+            copilot_ev(3, "assistant.turn_end", serde_json::json!({})),
+        ),
+    )
+    .unwrap();
+    fs::write(second.parent().unwrap().join("inuse.5555.hold"), "").unwrap();
+    {
+        let mut s = scanner::Scanner::new();
+        let agents = scan_copilot(&mut s, &[4242, 5555]);
+        let a1 = agents.iter().find(|a| a.pid == 4242).unwrap();
+        let a2 = agents.iter().find(|a| a.pid == 5555).unwrap();
+        assert_eq!((a1.session_match, a1.last_message.as_deref()), (SessionMatch::Exact, Some("reply from live")));
+        assert_eq!((a2.session_match, a2.last_message.as_deref()), (SessionMatch::Exact, Some("reply from second")));
+        assert_eq!(s.history(a1).unwrap().unwrap().messages[1].text, "reply from live");
+        assert_eq!(s.history(a2).unwrap().unwrap().messages[1].text, "reply from second");
+    }
+
+    // Removing a marker between scan and history while an unrelated recent log exists must not
+    // jump to the unrelated log; moving the marker to a fresh session with no log yet recovers
+    // cleanly without cross-session history.
+    {
+        let mut s = scanner::Scanner::new();
+        let agents = scan_copilot(&mut s, &[4242]);
+        let owner = &agents[0];
+        assert_eq!(owner.session_match, SessionMatch::Exact);
+
+        fs::remove_file(live.parent().unwrap().join("inuse.4242.hold")).unwrap();
+        let unrelated = copilot_session(&dir, "unrelated", &format!("id: unrelated\ncwd: {}\n", cwd.display()));
+        fs::write(
+            &unrelated,
+            format!(
+                "{}\n{}\n",
+                copilot_ev(0, "user.message", serde_json::json!({"content": "other prompt"})),
+                copilot_ev(1, "assistant.message", serde_json::json!({"content": "unrelated reply"})),
+            ),
+        )
+        .unwrap();
+        // History still uses the scan's chosen log (`live`), never jumping to `unrelated`.
+        let h = s.history(owner).unwrap().unwrap();
+        assert_eq!(h.messages[1].text, "reply from live");
+
+        // Move marker to a new session with no log yet (`/clear`), then scan again.
+        let fresh = dir.join("session-state").join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::write(fresh.join("inuse.4242.hold"), "").unwrap();
+        let agents = scan_copilot(&mut s, &[4242]);
+        let owner = &agents[0];
+        assert_eq!(owner.session_match, SessionMatch::Exact);
+        assert_eq!(owner.state, State::Idle);
+        assert_eq!(owner.session_id.as_deref(), Some("fresh"));
+        assert!(s.history(owner).unwrap().unwrap().messages.is_empty(), "no cross-session history before first write");
+
+        // Once the new session writes a message, history picks it up.
+        fs::write(
+            fresh.join("events.jsonl"),
+            format!(
+                "{}\n{}\n",
+                copilot_ev(0, "user.message", serde_json::json!({"content": "fresh prompt"})),
+                copilot_ev(1, "assistant.message", serde_json::json!({"content": "fresh reply"})),
+            ),
+        )
+        .unwrap();
+        let h = s.history(owner).unwrap().unwrap();
+        assert_eq!(h.messages.len(), 2);
+        assert_eq!(h.messages[1].text, "fresh reply");
+    }
+}
+
 /// A moved marker re-resolves on the next scan (`/clear` switches sessions); an absence
 /// caches briefly, like Codex's.
 #[test]
@@ -2843,6 +2996,24 @@ fn classifies_copilot_launch_shapes() {
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--allow-tool", "bash", "read"])), Some(Kind::Copilot));
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "-sn", "my feature"])), Some(Kind::Copilot));
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--future-flag"])), Some(Kind::Copilot));
+    // Interactive remote-control sessions and Lantern's own MCP launch stay visible.
+    assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--remote"])), Some(Kind::Copilot));
+    assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--remote", "-n", "deploy"])), Some(Kind::Copilot));
+    assert_eq!(scanner::classify(&proc(&["node", "/x/node_modules/.bin/copilot", "--remote"])), Some(Kind::Copilot));
+    assert_eq!(
+        scanner::classify(&proc(&["node", "/x/node_modules/@github/copilot/npm-loader.js", "--remote", "-n", "deploy"])),
+        Some(Kind::Copilot)
+    );
+    assert_eq!(
+        scanner::classify(&proc(&[
+            "/usr/local/bin/copilot",
+            "--additional-mcp-config",
+            "@/x.json",
+            "--allow-all-tools",
+            "--allow-all-paths",
+        ])),
+        Some(Kind::Copilot)
+    );
     // Words after `--` are never subcommands (GitHub errors on them).
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--", "deploy"])), None);
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--", "sessions"])), None);
@@ -2852,10 +3023,14 @@ fn classifies_copilot_launch_shapes() {
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--prompt", "fix it"])), None);
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--acp"])), None);
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--server"])), None);
+    assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--server", "--remote"])), None);
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--headless"])), None);
+    assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--headless", "--remote"])), None);
     assert_eq!(scanner::classify(&proc(&["/usr/local/bin/copilot", "--help"])), None);
     assert_eq!(scanner::classify(&proc(&["node", "/x/node_modules/@github/copilot/npm-loader.js", "--prompt=fix it"])), None);
     assert_eq!(scanner::classify(&proc(&["node", "/x/node_modules/@github/copilot/npm-loader.js", "--acp"])), None);
+    assert_eq!(scanner::classify(&proc(&["node", "/x/node_modules/@github/copilot/npm-loader.js", "--server", "--remote"])), None);
+    assert_eq!(scanner::classify(&proc(&["node", "/x/node_modules/@github/copilot/npm-loader.js", "--headless", "--remote"])), None);
     assert_eq!(
         scanner::classify(&proc(&["node", "/x/node_modules/@github/copilot/npm-loader.js", "--yolo", "-n", "deploy"])),
         Some(Kind::Copilot)

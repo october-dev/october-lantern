@@ -1,6 +1,6 @@
 //! Finds agent processes and works out what each one is doing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use sysinfo::{Pid, System};
@@ -23,6 +23,8 @@ pub struct Scanner {
     claude_paths: HashMap<u32, (PathBuf, bool)>,
     /// Codex rollouts found without the process's open files (Windows): path, and whether exact.
     codex_paths: HashMap<u32, (PathBuf, bool)>,
+    /// Copilot session log chosen by the latest scan per pid, reused by both status and history.
+    copilot_paths: HashMap<u32, CopilotMatch>,
     /// Handle numbers stay with an agent for its whole life; a new agent takes the lowest free one.
     handles: HashMap<u32, (Kind, usize)>,
     opencode_cache: HashMap<u32, ((u64, u64), SessionStatus)>,
@@ -41,6 +43,21 @@ pub struct Scanner {
     recent: Option<(std::time::Instant, Vec<crate::apps::Recent>)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CopilotMatch {
+    Exact(PathBuf),
+    Guessed(PathBuf),
+    Ambiguous,
+}
+
+pub(crate) struct CopilotScanInput<'a> {
+    pub(crate) pid: u32,
+    pub(crate) child: Option<u32>,
+    pub(crate) cwd: Option<&'a std::path::Path>,
+    pub(crate) start_time: u64,
+    pub(crate) copilot_home: Option<&'a str>,
+}
+
 #[derive(PartialEq)]
 enum HistoryStamp {
     File(Kind, PathBuf, u64, u64, std::time::SystemTime),
@@ -55,11 +72,12 @@ fn is_helper(kind: Kind, args: &[String]) -> bool {
         Kind::Codex => (&["exec", "e", "mcp", "mcp-server", "app-server", "login", "logout", "proto"], &[]),
         Kind::Opencode => (&["serve", "run", "mcp"], &[]),
         // GitHub Copilot's one-shot and server modes (`--prompt=PROMPT` is a documented
-        // spelling; `--server`/`--headless`/`--remote` are legacy SDK server startup, not
-        // interactive). This runs for native and npm launches alike.
+        // spelling; `--server`/`--headless` are SDK server startup, not interactive, whereas
+        // standalone `--remote` enables remote control of an interactive session). This runs
+        // for native and npm launches alike.
         Kind::Copilot => (
             &["mcp", "serve", "exec", "run", "login"],
-            &["-p", "--print", "--prompt", "--acp", "--server", "--headless", "--remote", "-h", "--help", "-v", "--version"],
+            &["-p", "--print", "--prompt", "--acp", "--server", "--headless", "-h", "--help", "-v", "--version"],
         ),
         _ => (&["mcp", "serve", "exec", "run", "login"], &["-p", "--print", "--prompt"]),
     };
@@ -362,6 +380,7 @@ impl Scanner {
             transcripts: Transcripts::default(),
             claude_paths: HashMap::new(),
             codex_paths: HashMap::new(),
+            copilot_paths: HashMap::new(),
             handles: HashMap::new(),
             opencode_cache: HashMap::new(),
             goose_cache: HashMap::new(),
@@ -416,6 +435,23 @@ impl Scanner {
         self.children = live.iter().filter_map(|pid| table.child_of(*pid).map(|c| (*pid, c))).collect();
         self.started = agents.iter().filter_map(|(p, _)| p.cwd.clone().map(|c| (p.pid, (c, p.start_time)))).collect();
         self.started_ms = agents.iter().map(|(p, _)| (p.pid, (p.start_time, p.start_ms))).collect();
+        let copilot_homes: Vec<(u32, Option<String>)> =
+            agents.iter().filter(|(_, k)| *k == Kind::Copilot).map(|(p, _)| (p.pid, self.environ(p.pid, "COPILOT_HOME"))).collect();
+        let copilot_inputs: Vec<CopilotScanInput<'_>> = agents
+            .iter()
+            .filter(|(_, k)| *k == Kind::Copilot)
+            .map(|(p, _)| {
+                let home = copilot_homes.iter().find(|(pid, _)| *pid == p.pid).and_then(|(_, h)| h.as_deref());
+                CopilotScanInput {
+                    pid: p.pid,
+                    child: self.children.get(&p.pid).copied(),
+                    cwd: p.cwd.as_deref(),
+                    start_time: p.start_time,
+                    copilot_home: home,
+                }
+            })
+            .collect();
+        self.resolve_copilot_matches(&copilot_inputs);
 
         let mut out = Vec::new();
         for (p, kind) in agents {
@@ -663,23 +699,10 @@ impl Scanner {
                     .or_else(|| self.codex_paths.get(&agent.pid).map(|(p, _)| p.clone()))
                     .map(|p| (Kind::Codex, p)),
                 Kind::Muse => self.transcripts.muse_path_for_pid(agent.pid).map(|p| (Kind::Muse, p)),
-                Kind::Copilot => {
-                    let home = self.environ(agent.pid, "COPILOT_HOME");
-                    let known = self.started.get(&agent.pid);
-                    let root = known.map(|(cwd, _)| crate::readers::copilot::root_for_env(cwd, home.as_deref()));
-                    let open = root.as_ref().and_then(|r| {
-                        let start = known.map(|(_, s)| *s).unwrap_or(0);
-                        self.transcripts.copilot_path_for_pid(r, agent.pid, start).or_else(|| {
-                            self.children.get(&agent.pid).copied().and_then(|c| self.transcripts.copilot_path_for_pid(r, c, start))
-                        })
-                    });
-                    let guessed = if open.is_none() {
-                        known.and_then(|(cwd, start)| root.as_ref().and_then(|r| crate::readers::copilot::session_file_in(r, cwd, *start)))
-                    } else {
-                        None
-                    };
-                    open.or(guessed).map(|p| (Kind::Copilot, p))
-                }
+                Kind::Copilot => match self.copilot_paths.get(&agent.pid) {
+                    Some(CopilotMatch::Exact(p) | CopilotMatch::Guessed(p)) => Some((Kind::Copilot, p.clone())),
+                    _ => None,
+                },
                 Kind::Pi | Kind::October | Kind::Gemini | Kind::Grok => {
                     let (cwd, start) = self.started.get(&agent.pid)?;
                     let path = if agent.kind == Kind::Gemini {
@@ -867,34 +890,7 @@ impl Scanner {
                 Some(path) => found(self.transcripts.cached(&path, crate::readers::muse::parse), SessionMatch::Exact),
                 None => (None, SessionMatch::None),
             },
-            Kind::Copilot => {
-                // The npm wrapper doesn't hold the marker; its native child does. The
-                // parent's start time stands in for the child's where open files can't be
-                // read: the parent is always older, so a genuinely stale marker still fails.
-                let child = self.children.get(&p.pid).copied();
-                let home = self.environ(p.pid, "COPILOT_HOME");
-                let root = p.cwd.as_deref().map(|c| crate::readers::copilot::root_for_env(c, home.as_deref()));
-                let open = root.as_ref().and_then(|r| {
-                    self.transcripts
-                        .copilot_path_for_pid(r, p.pid, p.start_time)
-                        .or_else(|| child.and_then(|c| self.transcripts.copilot_path_for_pid(r, c, p.start_time)))
-                });
-                if let Some(path) = open {
-                    // A marker with no log yet (`/clear` before its first write, resume
-                    // before the first prompt): an empty session, still exact.
-                    if !path.is_file() {
-                        let mut status = idle();
-                        status.session_id = path.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
-                        return (Some(status), SessionMatch::Exact);
-                    }
-                    return found(self.transcripts.cached(&path, crate::readers::copilot::parse), SessionMatch::Exact);
-                }
-                let (Some(cwd), Some(root)) = (p.cwd.as_deref(), root) else { return (None, SessionMatch::None) };
-                match crate::readers::copilot::session_file_in(&root, cwd, p.start_time) {
-                    Some(path) => found(self.transcripts.cached(&path, crate::readers::copilot::parse), SessionMatch::Guessed),
-                    None => (Some(idle()), SessionMatch::None),
-                }
-            }
+            Kind::Copilot => self.copilot_status(p.pid, p.cwd.as_deref()),
             // No session file since the process started means nothing has happened yet.
             Kind::Pi | Kind::October => {
                 let Some(cwd) = p.cwd.as_deref() else { return (None, SessionMatch::None) };
@@ -954,6 +950,68 @@ impl Scanner {
                 (Some(status), m)
             }
             _ => (None, SessionMatch::None),
+        }
+    }
+
+    /// Resolve Copilot session logs for all live Copilot processes in one scan: exact marker
+    /// matches first, then folder guesses that never reuse a log already matched exactly to
+    /// another live process (regardless of scan order).
+    pub(crate) fn resolve_copilot_matches(&mut self, procs: &[CopilotScanInput<'_>]) {
+        self.copilot_paths.clear();
+        let mut exact_claimed: HashSet<PathBuf> = HashSet::new();
+        let roots: Vec<Option<PathBuf>> =
+            procs.iter().map(|p| p.cwd.map(|c| crate::readers::copilot::root_for_env(c, p.copilot_home))).collect();
+        // Pass 1: exact matches across all live Copilot processes. The npm wrapper doesn't hold
+        // the marker; its native child does. The parent's start time stands in for the child's
+        // where open files can't be read: the parent is always older, so a genuinely stale
+        // marker still fails.
+        for (p, root) in procs.iter().zip(&roots) {
+            let open = root.as_ref().and_then(|r| {
+                self.transcripts
+                    .copilot_path_for_pid(r, p.pid, p.start_time)
+                    .or_else(|| p.child.and_then(|c| self.transcripts.copilot_path_for_pid(r, c, p.start_time)))
+            });
+            if let Some(path) = open {
+                exact_claimed.insert(path.clone());
+                self.copilot_paths.insert(p.pid, CopilotMatch::Exact(path));
+            }
+        }
+        // Pass 2: folder guesses for processes without an exact match. A guess that hits a log
+        // already owned exactly by another live process is withheld as ambiguous.
+        for (p, root) in procs.iter().zip(&roots) {
+            if self.copilot_paths.contains_key(&p.pid) {
+                continue;
+            }
+            let (Some(cwd), Some(root)) = (p.cwd, root.as_deref()) else { continue };
+            if let Some(path) = crate::readers::copilot::session_file_in(root, cwd, p.start_time) {
+                let m = if exact_claimed.contains(&path) { CopilotMatch::Ambiguous } else { CopilotMatch::Guessed(path) };
+                self.copilot_paths.insert(p.pid, m);
+            }
+        }
+    }
+
+    pub(crate) fn copilot_status(&mut self, pid: u32, cwd: Option<&std::path::Path>) -> (Option<SessionStatus>, SessionMatch) {
+        let found = |s: Option<SessionStatus>, m: SessionMatch| match s {
+            Some(s) => (Some(s), m),
+            None => (None, SessionMatch::None),
+        };
+        match self.copilot_paths.get(&pid).cloned() {
+            Some(CopilotMatch::Exact(path)) => {
+                // A marker with no log yet (`/clear` before its first write, resume
+                // before the first prompt): an empty session, still exact.
+                if !path.is_file() {
+                    let mut status = idle();
+                    status.session_id = path.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+                    return (Some(status), SessionMatch::Exact);
+                }
+                found(self.transcripts.cached(&path, crate::readers::copilot::parse), SessionMatch::Exact)
+            }
+            Some(CopilotMatch::Guessed(path)) => {
+                found(self.transcripts.cached(&path, crate::readers::copilot::parse), SessionMatch::Guessed)
+            }
+            Some(CopilotMatch::Ambiguous) => (None, SessionMatch::Ambiguous),
+            None if cwd.is_some() => (Some(idle()), SessionMatch::None),
+            None => (None, SessionMatch::None),
         }
     }
 }
