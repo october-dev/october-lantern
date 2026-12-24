@@ -639,7 +639,16 @@ fn codex_hooks_path() -> PathBuf {
 }
 
 fn codex_previous_path() -> PathBuf {
-    support_dir().join("codex-notify-previous.json")
+    let default = home().join(".codex");
+    let dir = codex_home();
+    if dir == default {
+        support_dir().join("codex-notify-previous.json")
+    } else {
+        use sha2::Digest;
+        let h = sha2::Sha256::digest(dir.to_string_lossy().as_bytes());
+        let tag: String = h[..4].iter().map(|b| format!("{b:02x}")).collect();
+        support_dir().join(format!("codex-notify-previous-{tag}.json"))
+    }
 }
 
 fn chain_previous_codex_notify(raw: &str) {

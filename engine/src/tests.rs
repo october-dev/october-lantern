@@ -235,14 +235,24 @@ fn hooks_install_uninstall_and_missing_app() {
     assert!(hooks::install().is_err());
     assert_eq!(fs::read_to_string(home.join(".claude/settings.json")).unwrap(), before);
 
-    // CODEX_HOME overrides ~/.codex for both hooks.json and config.toml.
-    let custom_codex = home.join("custom-codex");
-    fs::create_dir_all(&custom_codex).unwrap();
-    unsafe { std::env::set_var("CODEX_HOME", &custom_codex) };
+    // CODEX_HOME overrides ~/.codex for hooks.json, config.toml, and its saved previous notifier.
+    let custom_a = home.join("custom-codex-a");
+    let custom_b = home.join("custom-codex-b");
+    fs::create_dir_all(&custom_a).unwrap();
+    fs::create_dir_all(&custom_b).unwrap();
+    fs::write(custom_a.join("config.toml"), "notify = [\"notifier-a\"]\n").unwrap();
+    fs::write(custom_b.join("config.toml"), "notify = [\"notifier-b\"]\n").unwrap();
+    unsafe { std::env::set_var("CODEX_HOME", &custom_a) };
     hooks::install().unwrap();
-    assert!(fs::read_to_string(custom_codex.join("hooks.json")).unwrap().contains("PermissionRequest"));
-    assert!(fs::read_to_string(custom_codex.join("config.toml")).unwrap().contains("lantern-engine"));
+    assert!(fs::read_to_string(custom_a.join("hooks.json")).unwrap().contains("PermissionRequest"));
+    unsafe { std::env::set_var("CODEX_HOME", &custom_b) };
+    hooks::install().unwrap();
+    assert!(fs::read_to_string(custom_b.join("hooks.json")).unwrap().contains("PermissionRequest"));
+    hooks::uninstall().unwrap();
+    assert!(fs::read_to_string(custom_b.join("config.toml")).unwrap().contains("notifier-b"));
+    unsafe { std::env::set_var("CODEX_HOME", &custom_a) };
     hooks::uninstall_everything().unwrap();
+    assert!(fs::read_to_string(custom_a.join("config.toml")).unwrap().contains("notifier-a"));
     unsafe { std::env::remove_var("CODEX_HOME") };
 }
 
