@@ -2467,7 +2467,14 @@ fn copilot_scanner_and_history_keep_each_conversation_with_its_owner() {
     let scan_copilot = |s: &mut scanner::Scanner, pids: &[u32]| -> Vec<Agent> {
         let inputs: Vec<_> = pids
             .iter()
-            .map(|&pid| scanner::CopilotScanInput { pid, child: None, cwd: Some(&cwd), start_time: started, copilot_home: Some(&home_str) })
+            .map(|&pid| {
+                let home = match pid {
+                    9999 => "..", // Same home as 4242 via proj/..
+                    6666 => ".",  // Independent home under proj
+                    _ => home_str.as_str(),
+                };
+                scanner::CopilotScanInput { pid, child: None, cwd: Some(&cwd), start_time: started, copilot_home: Some(home) }
+            })
             .collect();
         s.resolve_copilot_matches(&inputs);
         let mut out: Vec<Agent> = pids
@@ -2492,7 +2499,7 @@ fn copilot_scanner_and_history_keep_each_conversation_with_its_owner() {
 
     // Exact owner + second process with duplicate or missing markers, in EITHER scan order:
     // only the exact owner shows `live`; the second process is withheld as ambiguous.
-    for other_pid in [7777, 8888] {
+    for other_pid in [7777, 8888, 9999] {
         for order in [[4242, other_pid], [other_pid, 4242]] {
             let mut s = scanner::Scanner::new();
             let agents = scan_copilot(&mut s, &order);
@@ -2510,6 +2517,13 @@ fn copilot_scanner_and_history_keep_each_conversation_with_its_owner() {
             assert!(s.history(other).is_none(), "ambiguous card must not show owner's history");
         }
     }
+
+    let independent = copilot_session(&cwd, "live", &format!("id: live\ncwd: {}\n", cwd.display()));
+    fs::write(independent, copilot_ev(0, "user.message", serde_json::json!({"content": "other home"})) + "\n").unwrap();
+    let mut s = scanner::Scanner::new();
+    let pair = scan_copilot(&mut s, &[4242, 6666]);
+    assert_eq!(pair[1].session_match, SessionMatch::Guessed);
+    assert_eq!(s.history(&pair[1]).unwrap().unwrap().messages[0].text, "other home");
 
     // Two distinct exact matches in the same folder both keep their own conversations.
     let second = copilot_session(&dir, "second", &format!("id: second\ncwd: {}\n", cwd.display()));

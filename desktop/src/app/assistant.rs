@@ -701,11 +701,7 @@ impl Lantern {
         self.track_tasks();
     }
 
-    /// Stop (Swift `Assistant.stop`): Lantern's answer ends where it is; a working agent gets
-    /// Escape, as in its terminal, and stays open for what you say next. Never a Grok or Goose:
-    /// Escape doesn't stop them, so they get no Stop and no "Stopped" claim. Copilot has no
-    /// reliable interrupt through Lantern (one Escape only clears its input), so Stop sends
-    /// nothing there: it says so and brings the terminal forward instead of claiming it stopped.
+    /// Stop Lantern's own answer or send Escape to a stoppable working agent.
     pub(super) fn stop_assistant(&mut self) {
         if self.model.assistant.asking {
             self.asking.generation.fetch_add(1, Ordering::SeqCst);

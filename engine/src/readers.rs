@@ -1329,7 +1329,7 @@ pub mod copilot {
 
     /// Whether two paths name the same file (the open-files list is canonicalized; the
     /// session root may not be).
-    fn same_file(a: &Path, b: &Path) -> bool {
+    pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
         a == b || fs::canonicalize(a).ok().zip(fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y)
     }
 

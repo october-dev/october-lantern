@@ -1,6 +1,6 @@
 //! Finds agent processes and works out what each one is doing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use sysinfo::{Pid, System};
@@ -958,7 +958,6 @@ impl Scanner {
     /// another live process (regardless of scan order).
     pub(crate) fn resolve_copilot_matches(&mut self, procs: &[CopilotScanInput<'_>]) {
         self.copilot_paths.clear();
-        let mut exact_claimed: HashSet<PathBuf> = HashSet::new();
         let roots: Vec<Option<PathBuf>> =
             procs.iter().map(|p| p.cwd.map(|c| crate::readers::copilot::root_for_env(c, p.copilot_home))).collect();
         // Pass 1: exact matches across all live Copilot processes. The npm wrapper doesn't hold
@@ -972,7 +971,6 @@ impl Scanner {
                     .or_else(|| p.child.and_then(|c| self.transcripts.copilot_path_for_pid(r, c, p.start_time)))
             });
             if let Some(path) = open {
-                exact_claimed.insert(path.clone());
                 self.copilot_paths.insert(p.pid, CopilotMatch::Exact(path));
             }
         }
@@ -984,7 +982,11 @@ impl Scanner {
             }
             let (Some(cwd), Some(root)) = (p.cwd, root.as_deref()) else { continue };
             if let Some(path) = crate::readers::copilot::session_file_in(root, cwd, p.start_time) {
-                let m = if exact_claimed.contains(&path) { CopilotMatch::Ambiguous } else { CopilotMatch::Guessed(path) };
+                let claimed = self
+                    .copilot_paths
+                    .values()
+                    .any(|m| matches!(m, CopilotMatch::Exact(owned) if crate::readers::copilot::same_file(owned, &path)));
+                let m = if claimed { CopilotMatch::Ambiguous } else { CopilotMatch::Guessed(path) };
                 self.copilot_paths.insert(p.pid, m);
             }
         }
