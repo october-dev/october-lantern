@@ -434,6 +434,12 @@ fn task_card(ui: &mut Ui, cx: &mut Ctx, turn: u64, link: &TaskLink, latest: bool
             let quiet = |ui: &mut Ui, text: &str| c::label(ui, text, 11.0, Weight::Regular, t::MUTED);
             match agent.state {
                 AgentState::Working => busy(ui, cx.env, "Working on it…"),
+                AgentState::NeedsInput if agent.question_kind.as_deref() == Some("other") => {
+                    if let Some(question) = agent.question.as_deref().filter(|_| latest) {
+                        ui.add(egui::Label::new(c::text(question, 13.0, Weight::Medium, t::AMBER)).wrap().selectable(true));
+                    }
+                    c::label(ui, "Open agent to answer in its terminal.", 11.0, Weight::Regular, t::AMBER);
+                }
                 AgentState::NeedsInput if !agent.is_answerable() => {
                     c::label(ui, "Needs your answer. Reply below.", 11.0, Weight::Regular, t::AMBER);
                 }
@@ -999,6 +1005,53 @@ mod tests {
             assert!(texts.iter().any(|(text, _)| text == expected), "{state:?} shows {expected:?}");
             assert!(!texts.iter().any(|(text, _)| text.starts_with("Done")), "{state:?} never claims the task is done");
         }
+    }
+
+    #[test]
+    fn copilot_questions_point_to_the_terminal() {
+        let (ctx, assets, mut fixture) = setup("task");
+        fixture.model.assistant.turns[0].task.as_mut().unwrap().kind = AgentKind::new(AgentKind::COPILOT);
+        fixture.model.agents = vec![crate::model::Agent {
+            id: "demo".into(),
+            kind: AgentKind::new(AgentKind::COPILOT),
+            handle: "copilot-1".into(),
+            state: AgentState::NeedsInput,
+            can_reply: true,
+            question: Some("Allow make?".into()),
+            question_kind: Some("other".into()),
+            ..Default::default()
+        }];
+        let has = |texts: &Vec<(String, Rect)>, value: &str| texts.iter().any(|(text, _)| text == value);
+        let mut view = UiState::default();
+        let (_, actions, texts) = frame(&ctx, &assets, &fixture.model, &mut fixture.inputs, &mut view, Vec::new());
+        assert!(actions.is_empty(), "rendering does nothing: {actions:?}");
+        assert!(has(&texts, "Allow make?") && has(&texts, "Open agent to answer in its terminal."));
+        assert!(!has(&texts, "Needs your answer. Reply below."));
+        assert_eq!(
+            click(&ctx, &assets, &fixture.model, &mut fixture.inputs, &mut view, "Open agent ↗"),
+            vec![UiAction::OpenAgent { agent_id: "demo".into() }]
+        );
+
+        // A later task with another agent: the box now replies to that agent, so Copilot's card
+        // only points at its own terminal.
+        fixture.model.agents.push(crate::model::Agent {
+            id: "second".into(),
+            kind: AgentKind::new("claude"),
+            handle: "claude-2".into(),
+            state: AgentState::Working,
+            can_reply: true,
+            ..Default::default()
+        });
+        fixture.model.assistant.turns.push(AssistantTurn {
+            id: 2,
+            task: Some(TaskLink { kind: AgentKind::new("claude"), agent_id: Some("second".into()), ..Default::default() }),
+            ..Default::default()
+        });
+        assert_eq!(fixture.model.assistant_agent().unwrap().id, "second");
+        let mut view = UiState::default();
+        let (_, _, texts) = frame(&ctx, &assets, &fixture.model, &mut fixture.inputs, &mut view, Vec::new());
+        assert!(has(&texts, "Open agent to answer in its terminal."));
+        assert!(!has(&texts, "Allow make?") && !has(&texts, "Needs your answer. Reply below."));
     }
 
     #[test]
