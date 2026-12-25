@@ -19,6 +19,7 @@ struct AgentKind: RawRepresentable, Codable, Hashable {
     static let codex = AgentKind(rawValue: "codex")
     static let grok = AgentKind(rawValue: "grok")
     static let goose = AgentKind(rawValue: "goose")
+    static let aider = AgentKind(rawValue: "aider")
 
     /// Every agent Lantern supports, in the order New Session lists them.
     static let supported: [AgentKind] = [
