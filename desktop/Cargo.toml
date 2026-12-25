@@ -69,3 +69,8 @@ windows-sys = { version = "0.61", features = [
 # Explorer, the taskbar and Task Manager.
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "=0.1.31", default-features = false }
+
+# Nobody steps through the dependencies here. Leaving out their debug info makes a cold build cheaper and halves the
+# target folder. This crate keeps full debug info, and release builds are unaffected.
+[profile.dev.package."*"]
+debug = false
