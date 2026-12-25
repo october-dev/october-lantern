@@ -108,7 +108,10 @@ pub fn autostart_executable(enable: bool, executable: &Path) -> Result<()> {
     }
     let executable =
         executable.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$").replace('%', "%%");
-    private_write(&path, format!("[Desktop Entry]\nType=Application\nName=October Lantern\nExec=\"{executable}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n").as_bytes())
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=October Lantern\nExec=\"{executable}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    );
+    private_write(&path, entry.as_bytes())
 }
 
 #[cfg(test)]

@@ -942,6 +942,8 @@ pub struct SystemState {
     pub notifications_allowed: Option<bool>,
     pub update: Option<UpdateInfo>,
     pub checking_updates: bool,
+    /// Installed under a Linux package-managed directory (AUR, `.deb`): in-app updates are disabled and uninstall leaves removing the app itself to the package manager.
+    pub package_managed: bool,
     pub version: String,
     pub uninstall: Uninstall,
     /// Send Logs: the last report's outcome.

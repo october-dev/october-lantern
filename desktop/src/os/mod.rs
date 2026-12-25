@@ -349,6 +349,21 @@ pub fn installed_bundle(dir: &Path) -> bool {
             .any(|folder| folder.file_name().is_some_and(|name| name == "target") || folder.join("desktop/Cargo.toml").is_file())
 }
 
+/// Whether `dir` belongs to a Linux system package manager (such as AUR or `.deb` under `/usr`,
+/// excluding `/usr/local`). Package-managed installs disable in-app updates and leave removing
+/// the app itself to the package manager.
+pub fn package_managed_dir(dir: &Path) -> bool {
+    cfg!(target_os = "linux") && dir.starts_with("/usr") && !dir.starts_with("/usr/local")
+}
+
+/// Whether this running Lantern is installed under a Linux package-managed directory.
+pub fn package_managed() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(package_managed_dir)).unwrap_or(false)
+}
+
 /// Uninstalling, except for the app itself (Swift `Support.uninstall`): the hooks, restoring the
 /// agents' own settings, and Lantern's data folder (the engine's `hooks remove-all`), the desktop
 /// integrations, and the settings. Best effort; each failure says what's left and how to remove it.
@@ -407,6 +422,13 @@ mod tests {
         make(&packaged, true);
         assert!(!installed_bundle(&packaged), "a package built inside the repo");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn package_managed_dir_recognizes_linux_usr_outside_usr_local() {
+        assert_eq!(package_managed_dir(Path::new("/usr/lib/october-lantern")), cfg!(target_os = "linux"));
+        assert!(!package_managed_dir(Path::new("/usr/local/lib/october-lantern")));
+        assert!(!package_managed_dir(Path::new("/home/user/Downloads/October-Lantern")));
     }
 
     #[test]

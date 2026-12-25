@@ -42,7 +42,7 @@ impl Lantern {
             item("Settings…".into(), "settings"),
         ]);
         // The Mac's updater asks by itself; here a newer version shows up in the menu.
-        if self.model.system.update.as_ref().is_some_and(|update| update.newer) {
+        if !self.model.system.package_managed && self.model.system.update.as_ref().is_some_and(|update| update.newer) {
             menu.push(item("Check for Updates…".into(), "updates"));
         }
         menu.extend([None, item("Quit October Lantern".into(), "quit")]);
