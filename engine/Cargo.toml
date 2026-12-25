@@ -54,3 +54,8 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # Only the Noise interoperability test derives libsodium-style seed keys.
 blake2 = "0.11.0"
+
+# Nobody steps through the dependencies here. Leaving out their debug info makes a cold build cheaper and halves the
+# target folder. This crate keeps full debug info, and release builds are unaffected.
+[profile.dev.package."*"]
+debug = false
