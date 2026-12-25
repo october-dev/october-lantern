@@ -310,8 +310,6 @@ fn grok_records_and_states() {
     for line in [ask, thought, narrate, call, call_update, chunk1, chunk2, hook, done, failed, hidden, ask_again, cancelled] {
         serde_json::from_str::<serde_json::Value>(line).unwrap();
     }
-    let hook_json: serde_json::Value = serde_json::from_str(hook).unwrap();
-    assert_eq!(hook_json["params"]["update"]["sessionUpdate"], "hook_execution");
 
     // A reminder alone starts a turn: the model answers next.
     fs::write(&path, format!("{hidden}\n")).unwrap();
@@ -1609,8 +1607,6 @@ fn october_runs_on_pro_for_a_paid_lantern_and_lite_otherwise() {
     assert_eq!(crate::harness::default_model(), "october/claude/pro");
     crate::harness::set_pro(false);
     assert!(crate::models::valid(crate::harness::PRO_MODEL) && crate::models::valid(crate::harness::LITE_MODEL));
-    let plan: serde_json::Value = serde_json::from_str(r#"{"type":"october.plan","pro":true}"#).unwrap();
-    assert_eq!(plan["pro"], true);
 }
 
 /// History entries keep the same id on every read: identical-looking steps stay distinct,

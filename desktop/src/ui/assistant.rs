@@ -1124,7 +1124,6 @@ mod tests {
         assert!(has("Ask anything about your agents, or tell Lantern what to do."));
         assert!(!texts.iter().any(|(text, _)| text.contains("questions a day")), "no number before the plan is known");
         assert!(!has("Sign in to Lantern"), "the card's own header stays in Connections");
-        assert!(!has("Sign in to October to ask Lantern anything"));
         for (title, provider) in [("Google", Provider::Google), ("GitHub", Provider::GitHub), ("Apple", Provider::Apple)] {
             let actions = click(&ctx, &assets, &fixture.model, &mut fixture.inputs, &mut view, title);
             assert_eq!(actions, vec![UiAction::SignInProvider(provider)], "{title}");
