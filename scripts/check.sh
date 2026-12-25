@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # The gate every change must pass: engine format, lints and tests; the app's build and tests; and
 # shell syntax. release.sh runs it before building, and CI runs it on every push.
-#   scripts/check.sh
+#   scripts/check.sh            everything
+#   scripts/check.sh engine     only the engine crate (Linux CI runs the two crates side by side)
+#   scripts/check.sh desktop    everything but the engine crate
 set -euo pipefail
+PART="${1:-all}"
+case "$PART" in all|engine|desktop) ;; *) echo "Usage: scripts/check.sh [engine|desktop]" >&2; exit 1 ;; esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -26,8 +30,14 @@ DESKTOP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/desktop/Cargo.toml
   exit 1
 }
 
-echo "==> engine"
-(cd "$ROOT/engine" && cargo fmt --all -- --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
+if [[ "$PART" != desktop ]]; then
+  echo "==> engine"
+  (cd "$ROOT/engine" && cargo fmt --all -- --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
+fi
+if [[ "$PART" == engine ]]; then
+  echo "==> engine checks passed"
+  exit 0
+fi
 
 case "$(uname -s)" in
   Darwin)
