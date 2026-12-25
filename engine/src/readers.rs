@@ -1285,17 +1285,17 @@ pub mod aider {
         (stamp, body)
     }
 
-    /// Local slash commands (`/add`, `/tokens`, `/clear`, …) don't invoke the LLM and never write
-    /// an `ai_output` block. Only `/ask`, `/code`, and `/architect` with a prompt start a turn.
+    /// Returns true for `#### ` lines Aider writes that are not real user prompts:
+    /// empty Enter (`#### <blank>`) and `confirm_ask`'s group-preference echo.
+    fn is_non_prompt_user_line(text: &str) -> bool {
+        text == "<blank>" || text.contains(" (Y)es/(N)o")
+    }
+
+    /// Slash commands (`/add`, `/git`, `/ask`, …) are local commands; chat commands like `/ask q`
+    /// echo `q` as a separate `#### q  ` prompt when Aider invokes the model.
     fn starts_llm_turn(user_text: &str) -> bool {
         let trimmed = user_text.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        if !trimmed.starts_with('/') {
-            return true;
-        }
-        ["/ask ", "/code ", "/architect "].iter().any(|p| trimmed.starts_with(p))
+        !trimmed.is_empty() && !trimmed.starts_with('/') && !is_non_prompt_user_line(trimmed)
     }
 
     enum Block {
@@ -1325,25 +1325,31 @@ pub mod aider {
         len >= open_len && trimmed[len..].trim().is_empty()
     }
 
+    /// Aider's `user_input` writes `#### <line>  ` (every prompt line ends with two spaces).
+    fn is_aider_prompt_line(line: &str) -> bool {
+        (line.starts_with("#### ") || line == "####") && line.ends_with("  ")
+    }
+
+    /// Aider's `tool_output` writes `> <first line>` and terminates the record with two trailing spaces.
+    fn is_aider_record_in_fence(line: &str) -> bool {
+        is_aider_prompt_line(line) || (line.starts_with("> ") && line.ends_with("  "))
+    }
+
     fn parse_blocks(session_body: &str) -> Vec<Block> {
         let mut blocks = Vec::new();
         let mut user_lines: Vec<String> = Vec::new();
         let mut agent_lines: Vec<String> = Vec::new();
-        // True before the first LLM prompt or after a local slash command (`/git`, `/add`, …):
-        // no assistant reply is expected until the next LLM prompt.
-        let mut in_local_command = true;
-        // True while skipping a `> ...` Aider tool/cost banner and its un-prefixed continuation
-        // lines; cleared on the next blank line so automatic reflection/correction replies still parse.
-        let mut in_tool_output = false;
+        // True while skipping a multi-line `> ...` Aider notice (from `tool_output`) until its
+        // terminating line ending in two spaces.
+        let mut in_notice = false;
         let mut code_fence: Option<(char, usize)> = None;
         let mut prev_blank = true;
 
-        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>, local: &mut bool| {
+        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>| {
             if !lines.is_empty() {
                 let text = lines.join("\n").trim().to_string();
                 lines.clear();
-                if !text.is_empty() {
-                    *local = !starts_llm_turn(&text);
+                if !text.is_empty() && !is_non_prompt_user_line(&text) {
                     blocks.push(Block::User(text));
                 }
             }
@@ -1358,64 +1364,71 @@ pub mod aider {
             }
         };
 
-        let raw_lines: Vec<&str> = session_body.lines().map(|l| l.trim_end_matches('\r')).collect();
-        for (idx, &line) in raw_lines.iter().enumerate() {
+        for raw in session_body.lines() {
+            let line = raw.trim_end_matches('\r');
             let trimmed = line.trim_start();
+
             if let Some((ch, len)) = code_fence {
                 if fence_close(trimmed, ch, len) {
                     code_fence = None;
+                    agent_lines.push(line.to_string());
+                    prev_blank = false;
+                    continue;
                 }
-                agent_lines.push(line.to_string());
-                prev_blank = line.trim().is_empty();
-                continue;
+                if prev_blank && is_aider_record_in_fence(line) {
+                    // Interrupted reply (Ctrl+C inside a fenced block): end the open fence at the
+                    // next Aider record so parsing stays append-stable and never swallows prompts.
+                    code_fence = None;
+                    flush_agent(&mut blocks, &mut agent_lines);
+                } else {
+                    agent_lines.push(line.to_string());
+                    prev_blank = line.trim().is_empty();
+                    continue;
+                }
             }
-            if !in_local_command
-                && !in_tool_output
-                && let Some((ch, len)) = fence_open(trimmed)
-                && raw_lines[idx + 1..].iter().any(|l| fence_close(l.trim_start(), ch, len))
-            {
-                flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
-                code_fence = Some((ch, len));
-                agent_lines.push(line.to_string());
-                prev_blank = false;
-                continue;
+
+            if in_notice {
+                if prev_blank && is_aider_prompt_line(line) {
+                    in_notice = false;
+                } else {
+                    if line.ends_with("  ") {
+                        in_notice = false;
+                    }
+                    prev_blank = line.trim().is_empty();
+                    continue;
+                }
             }
+
             if let Some(rest) = line.strip_prefix("#### ") {
                 flush_agent(&mut blocks, &mut agent_lines);
-                in_tool_output = false;
                 let cleaned = rest.strip_suffix("  ").unwrap_or(rest);
                 user_lines.push(cleaned.to_string());
                 prev_blank = false;
             } else if line == "####" {
                 flush_agent(&mut blocks, &mut agent_lines);
-                in_tool_output = false;
                 user_lines.push(String::new());
                 prev_blank = false;
-            } else if line.starts_with('>') {
-                flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
-                if prev_blank || in_local_command || in_tool_output {
-                    flush_agent(&mut blocks, &mut agent_lines);
-                    in_tool_output = true;
-                } else {
-                    agent_lines.push(line.to_string());
-                }
+            } else if line.starts_with("> ") && (prev_blank || !user_lines.is_empty()) {
+                flush_user(&mut blocks, &mut user_lines);
+                flush_agent(&mut blocks, &mut agent_lines);
+                in_notice = !line.ends_with("  ");
                 prev_blank = false;
             } else if line.trim().is_empty() {
-                flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
-                in_tool_output = false;
+                flush_user(&mut blocks, &mut user_lines);
                 if !agent_lines.is_empty() {
                     agent_lines.push(String::new());
                 }
                 prev_blank = true;
             } else {
-                flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
-                if !in_local_command && !in_tool_output {
-                    agent_lines.push(line.to_string());
+                flush_user(&mut blocks, &mut user_lines);
+                if let Some((ch, len)) = fence_open(trimmed) {
+                    code_fence = Some((ch, len));
                 }
+                agent_lines.push(line.to_string());
                 prev_blank = false;
             }
         }
-        flush_user(&mut blocks, &mut user_lines, &mut in_local_command);
+        flush_user(&mut blocks, &mut user_lines);
         flush_agent(&mut blocks, &mut agent_lines);
         blocks
     }
@@ -1432,11 +1445,11 @@ pub mod aider {
         for block in parse_blocks(body) {
             match block {
                 Block::User(text) => {
-                    if status.title.is_none() && starts_llm_turn(&text) {
-                        let first = text.lines().next().unwrap_or(&text);
-                        status.title = Some(truncate(first, 80));
-                    }
                     if starts_llm_turn(&text) {
+                        if status.title.is_none() {
+                            let first = text.lines().next().unwrap_or(&text);
+                            status.title = Some(truncate(first, 80));
+                        }
                         state = State::Working;
                         last_message = None;
                     }
@@ -1455,10 +1468,9 @@ pub mod aider {
     }
 
     pub fn history(path: &Path) -> Option<Chat> {
-        let meta_len = fs::metadata(path).ok()?.len();
         let tail = read_range(path, true, crate::history::TAIL_BYTES)?;
-        let whole = meta_len <= crate::history::TAIL_BYTES;
-        let (_, body) = current_session(&tail);
+        let (stamp, body) = current_session(&tail);
+        let whole = stamp.is_some();
         let mut out = Vec::new();
         for (i, block) in parse_blocks(body).into_iter().enumerate() {
             match block {
