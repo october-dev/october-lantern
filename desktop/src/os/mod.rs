@@ -349,30 +349,17 @@ pub fn installed_bundle(dir: &Path) -> bool {
             .any(|folder| folder.file_name().is_some_and(|name| name == "target") || folder.join("desktop/Cargo.toml").is_file())
 }
 
-/// Whether `dir` belongs to a Linux package manager (AUR, `.deb`, Flatpak, or an explicit
-/// `.package-managed` marker beside the binary). Package-managed installs disable the in-app
-/// updater and in-app app removal so Lantern never fights pacman, apt, or Flatpak.
+/// Whether `dir` belongs to a Linux system package manager (such as AUR or `.deb` under `/usr`,
+/// excluding `/usr/local`). Package-managed installs disable in-app updates and leave removing
+/// the app itself to the package manager.
 pub fn package_managed_dir(dir: &Path) -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
-    }
-    dir.join(".package-managed").is_file() || (dir.starts_with("/usr") && !dir.starts_with("/usr/local")) || dir.starts_with("/app")
+    cfg!(target_os = "linux") && dir.starts_with("/usr") && !dir.starts_with("/usr/local")
 }
 
-/// Whether `LANTERN_PACKAGE_MANAGED` is set to `1` or `true` in the environment on Linux.
-pub fn package_managed_env() -> bool {
-    cfg!(target_os = "linux")
-        && std::env::var_os("LANTERN_PACKAGE_MANAGED").is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
-
-/// Whether this running Lantern is managed by a Linux package manager (`LANTERN_PACKAGE_MANAGED=1`
-/// or installed under a package-managed directory).
+/// Whether this running Lantern is installed under a Linux package-managed directory.
 pub fn package_managed() -> bool {
     if !cfg!(target_os = "linux") {
         return false;
-    }
-    if package_managed_env() {
-        return true;
     }
     std::env::current_exe().ok().and_then(|exe| exe.parent().map(package_managed_dir)).unwrap_or(false)
 }
@@ -438,18 +425,10 @@ mod tests {
     }
 
     #[test]
-    fn package_managed_dir_recognizes_system_prefixes_and_marker_file() {
-        let root = std::env::temp_dir().join(format!("lantern-pkg-{}", uuid::Uuid::new_v4().simple()));
-        let marked = root.join("custom-prefix");
-        std::fs::create_dir_all(&marked).unwrap();
-        assert!(!package_managed_dir(&marked));
-        std::fs::write(marked.join(".package-managed"), b"").unwrap();
-        assert_eq!(package_managed_dir(&marked), cfg!(target_os = "linux"));
+    fn package_managed_dir_recognizes_linux_usr_outside_usr_local() {
         assert_eq!(package_managed_dir(Path::new("/usr/lib/october-lantern")), cfg!(target_os = "linux"));
-        assert_eq!(package_managed_dir(Path::new("/app/lib/october-lantern")), cfg!(target_os = "linux"));
         assert!(!package_managed_dir(Path::new("/usr/local/lib/october-lantern")));
-        assert!(!package_managed_dir(&root.join("Downloads").join("October-Lantern")));
-        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!package_managed_dir(Path::new("/home/user/Downloads/October-Lantern")));
     }
 
     #[test]

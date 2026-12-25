@@ -581,7 +581,7 @@ fn about(ui: &mut Ui, cx: &mut Ctx) {
         });
         ui.add_space(14.0);
         if cx.model.system.package_managed {
-            caption(ui, "Updates are managed by your package manager.");
+            caption(ui, "Get updates from the same place you installed this package.");
         } else {
             let newer = cx.model.system.update.as_ref().is_some_and(|update| update.newer);
             let title = if cx.model.system.checking_updates {
@@ -626,13 +626,16 @@ fn about(ui: &mut Ui, cx: &mut Ctx) {
         }
     });
     group(ui, None, |ui| {
+        // Neutral like the Mac's Form button; only the confirmation's Uninstall is red.
+        if button_row(ui, "Uninstall October Lantern…") {
+            cx.view.settings_uninstall = true;
+        }
         if cx.model.system.package_managed {
-            caption(ui, "Installed by your package manager. Remove October Lantern with your package manager.");
+            caption(
+                ui,
+                "Signs out of October, removes the hooks (restoring your agents' settings), your saved AI key, saved conversations, routines, local data and settings, then quits. Remove the app itself with your package manager.",
+            );
         } else {
-            // Neutral like the Mac's Form button; only the confirmation's Uninstall is red.
-            if button_row(ui, "Uninstall October Lantern…") {
-                cx.view.settings_uninstall = true;
-            }
             caption(
                 ui,
                 &format!(
@@ -660,7 +663,12 @@ fn confirmation(ui: &mut Ui, cx: &mut Ctx) {
     let response = egui::Modal::new(ui.id().with("settings-uninstall")).show(ui.ctx(), |ui| {
         ui.set_width(380.0);
         c::label(ui, "Uninstall October Lantern?", 16.0, Weight::Semibold, t::INK);
-        c::label(ui, format!("This signs out of October, removes Lantern's hooks from Claude Code and Codex (restoring your previous settings), its support files and its settings, then {}. Your agents and any sessions Lantern started keep running.", removal(cx)), 12.0, Weight::Regular, t::MUTED);
+        let body = if cx.model.system.package_managed {
+            "This signs out of October, removes Lantern's hooks from Claude Code and Codex (restoring your previous settings), your saved AI key, saved conversations, routines, local data and settings, then quits. Remove the app itself separately with your package manager. Your agents and any sessions Lantern started keep running.".to_string()
+        } else {
+            format!("This signs out of October, removes Lantern's hooks from Claude Code and Codex (restoring your previous settings), its support files and its settings, then {}. Your agents and any sessions Lantern started keep running.", removal(cx))
+        };
+        c::label(ui, body, 12.0, Weight::Regular, t::MUTED);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Cancel").clicked() { cx.view.settings_uninstall = false; }
             if ui.button(c::text("Uninstall", 12.0, Weight::Semibold, t::RED)).clicked() { cx.view.settings_uninstall = false; cx.emit(UiAction::ConfirmUninstall); }
@@ -690,11 +698,21 @@ fn uninstall_status(ui: &mut Ui, cx: &mut Ctx) {
                 egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                     c::label(ui, failures.join("\n\n"), 12.0, Weight::Regular, t::MUTED);
                 });
+                if cx.model.system.package_managed {
+                    caption(ui, "Remove the app itself separately with your package manager.");
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Keep the App").clicked() {
+                    let keep = if cx.model.system.package_managed { "Keep Using Lantern" } else { "Keep the App" };
+                    if ui.button(keep).clicked() {
                         dismiss = true;
                     }
-                    let title = if cx.model.caps.platform == Platform::Windows { "Remove App Anyway" } else { "Move App to Trash Anyway" };
+                    let title = if cx.model.system.package_managed {
+                        "Quit"
+                    } else if cx.model.caps.platform == Platform::Windows {
+                        "Remove App Anyway"
+                    } else {
+                        "Move App to Trash Anyway"
+                    };
                     if ui.button(title).clicked() {
                         cx.emit(UiAction::RemoveAppAnyway);
                     }
@@ -923,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn package_managed_install_hides_in_app_update_and_uninstall_controls() {
+    fn package_managed_install_hides_in_app_updates_and_keeps_confirmed_cleanup() {
         let mut general = Screen::new(0);
         general.model.system.package_managed = true;
         let general_texts: Vec<String> = texts(&general.frame(Vec::new()).1).into_iter().map(|(t, _)| t).collect();
@@ -931,11 +949,32 @@ mod tests {
 
         let mut about = Screen::new(3);
         about.model.system.package_managed = true;
-        let about_texts: Vec<String> = texts(&about.frame(Vec::new()).1).into_iter().map(|(t, _)| t).collect();
-        assert!(!about_texts.iter().any(|t| t == "Check for Updates…"));
-        assert!(!about_texts.iter().any(|t| t == "Uninstall October Lantern…"));
-        assert!(about_texts.iter().any(|t| t.contains("Updates are managed by your package manager.")));
-        assert!(about_texts.iter().any(|t| t.contains("Remove October Lantern with your package manager.")));
+        let top_texts: Vec<String> = texts(&about.frame(Vec::new()).1).into_iter().map(|(t, _)| t).collect();
+        assert!(!top_texts.iter().any(|t| t == "Check for Updates…"));
+        assert!(top_texts.iter().any(|t| t.contains("same place you installed this package")));
+        let bottom_texts: Vec<String> = about
+            .reveal(
+                "Signs out of October, removes the hooks (restoring your agents' settings), your saved AI key, saved conversations, routines, local data and settings, then quits. Remove the app itself with your package manager.",
+            )
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(bottom_texts.iter().any(|t| t == "Uninstall October Lantern…"));
+
+        assert!(about.click("Uninstall October Lantern…").is_empty(), "requires explicit confirmation");
+        let confirm_texts: Vec<String> = texts(&about.frame(Vec::new()).1).into_iter().map(|(t, _)| t).collect();
+        assert!(confirm_texts.iter().any(|t| t.contains("saved conversations, routines") && t.contains("package manager")));
+        assert!(!confirm_texts.iter().any(|t| t.contains("Trash")));
+        assert_eq!(about.click("Uninstall"), vec![UiAction::ConfirmUninstall]);
+
+        about.model.system.uninstall = Uninstall::Partial { failures: vec!["Keyring locked.".into()] };
+        about.frame(Vec::new());
+        let partial_texts: Vec<String> = texts(&about.frame(Vec::new()).1).into_iter().map(|(t, _)| t).collect();
+        assert!(partial_texts.iter().any(|t| t.contains("Keyring locked.")));
+        assert!(partial_texts.iter().any(|t| t.contains("package manager")));
+        assert!(!partial_texts.iter().any(|t| t.contains("Trash") || t == "Remove App Anyway"));
+        assert_eq!(about.click("Keep Using Lantern"), vec![UiAction::DismissUninstall]);
+        assert_eq!(about.click("Quit"), vec![UiAction::RemoveAppAnyway]);
     }
 
     #[test]

@@ -128,7 +128,7 @@ impl Lantern {
     /// restarts into it.
     pub(super) fn check_updates(&mut self) {
         if self.model.system.package_managed {
-            self.show("Updates are managed by your package manager.");
+            self.show("Get updates from the same place you installed this package.");
             return;
         }
         if let Some(path) = self.upkeep.installed.take() {
