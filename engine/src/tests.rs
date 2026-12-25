@@ -2269,11 +2269,12 @@ fn aider_session_states_history_and_discovery() {
     fs::create_dir_all(&sub).unwrap();
     let path = dir.join(".aider.chat.history.md");
 
-    // Header only -> Idle.
-    let header = "# aider chat started at 2026-12-25 00:30:00\n\n> Aider v0.86.1  \n";
+    // Header + consecutive startup notices with no blank lines between them -> Idle (no fake reply).
+    let header = "# aider chat started at 2026-12-25 00:30:00\n\n> Aider v0.86.1  \n> Main model: claude-sonnet-4  \n> Git repo: .git with 10 files  \n";
     fs::write(&path, header).unwrap();
     let s = aider::parse(&path, 100);
     assert_eq!(s.state, Some(State::Idle));
+    assert_eq!(s.last_message, None);
     assert_eq!(s.session_id.as_deref(), Some("aider-2026-12-25-00-30-00"));
 
     // Local slash command with multiline notice (terminated by two trailing spaces) stays Idle.
@@ -2338,6 +2339,14 @@ fn aider_session_states_history_and_discovery() {
     let s = aider::parse(&path, 320);
     assert_eq!(s.state, Some(State::Waiting));
     assert_eq!(s.last_message.as_deref(), Some("Corrected the edge case too."));
+
+    // A reply opening with a Markdown blockquote (no trailing two spaces) is preserved as the reply,
+    // not swallowed as a multi-line notice.
+    let quoted_reply = format!("{header}\n#### explain  \n\n> quoted line\n\nHere is the explanation.\n\n> Tokens: 1k  \n");
+    fs::write(&path, &quoted_reply).unwrap();
+    let s = aider::parse(&path, 325);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("> quoted line\n\nHere is the explanation."));
 
     // (d) Interrupted reply ending inside an open fence followed by a new prompt and closed-fence reply
     // yields two user messages and two replies, with the second reply as last_message.

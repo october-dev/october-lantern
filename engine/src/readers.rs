@@ -1335,6 +1335,23 @@ pub mod aider {
         is_aider_prompt_line(line) || (line.starts_with("> ") && line.ends_with("  "))
     }
 
+    /// True when a `> ` line without trailing two spaces is closed by a line ending in two spaces
+    /// before the next Aider record (`#### …  ` or a blank-line-preceded `> …`) or EOF.
+    /// Distinguishes multi-line `tool_output` notices from Markdown blockquotes inside AI replies.
+    fn notice_has_terminator(lines: &[&str], start: usize) -> bool {
+        let mut prev_blank = false;
+        for &line in &lines[start + 1..] {
+            if prev_blank && (is_aider_prompt_line(line) || line.starts_with("> ")) {
+                return false;
+            }
+            if line.ends_with("  ") {
+                return true;
+            }
+            prev_blank = line.trim().is_empty();
+        }
+        false
+    }
+
     fn parse_blocks(session_body: &str) -> Vec<Block> {
         let mut blocks = Vec::new();
         let mut user_lines: Vec<String> = Vec::new();
@@ -1342,6 +1359,9 @@ pub mod aider {
         // True while skipping a multi-line `> ...` Aider notice (from `tool_output`) until its
         // terminating line ending in two spaces.
         let mut in_notice = false;
+        // True immediately after a finished notice so consecutive startup banners (`> Aider …  \n> Main model …  `)
+        // with no blank line between them are all recognized as notices.
+        let mut after_notice = false;
         let mut code_fence: Option<(char, usize)> = None;
         let mut prev_blank = true;
 
@@ -1364,8 +1384,8 @@ pub mod aider {
             }
         };
 
-        for raw in session_body.lines() {
-            let line = raw.trim_end_matches('\r');
+        let raw_lines: Vec<&str> = session_body.lines().map(|l| l.trim_end_matches('\r')).collect();
+        for (idx, &line) in raw_lines.iter().enumerate() {
             let trimmed = line.trim_start();
 
             if let Some((ch, len)) = code_fence {
@@ -1390,9 +1410,11 @@ pub mod aider {
             if in_notice {
                 if prev_blank && is_aider_prompt_line(line) {
                     in_notice = false;
+                    after_notice = false;
                 } else {
                     if line.ends_with("  ") {
                         in_notice = false;
+                        after_notice = true;
                     }
                     prev_blank = line.trim().is_empty();
                     continue;
@@ -1404,14 +1426,20 @@ pub mod aider {
                 let cleaned = rest.strip_suffix("  ").unwrap_or(rest);
                 user_lines.push(cleaned.to_string());
                 prev_blank = false;
+                after_notice = false;
             } else if line == "####" {
                 flush_agent(&mut blocks, &mut agent_lines);
                 user_lines.push(String::new());
                 prev_blank = false;
-            } else if line.starts_with("> ") && (prev_blank || !user_lines.is_empty()) {
+                after_notice = false;
+            } else if line.starts_with("> ")
+                && (prev_blank || after_notice || !user_lines.is_empty())
+                && (line.ends_with("  ") || notice_has_terminator(&raw_lines, idx))
+            {
                 flush_user(&mut blocks, &mut user_lines);
                 flush_agent(&mut blocks, &mut agent_lines);
                 in_notice = !line.ends_with("  ");
+                after_notice = line.ends_with("  ");
                 prev_blank = false;
             } else if line.trim().is_empty() {
                 flush_user(&mut blocks, &mut user_lines);
@@ -1419,6 +1447,7 @@ pub mod aider {
                     agent_lines.push(String::new());
                 }
                 prev_blank = true;
+                after_notice = false;
             } else {
                 flush_user(&mut blocks, &mut user_lines);
                 if let Some((ch, len)) = fence_open(trimmed) {
@@ -1426,6 +1455,7 @@ pub mod aider {
                 }
                 agent_lines.push(line.to_string());
                 prev_blank = false;
+                after_notice = false;
             }
         }
         flush_user(&mut blocks, &mut user_lines);
