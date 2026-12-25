@@ -23,6 +23,11 @@ pub struct Scanner {
     claude_paths: HashMap<u32, (PathBuf, bool)>,
     /// Codex rollouts found without the process's open files (Windows): path, and whether exact.
     codex_paths: HashMap<u32, (PathBuf, bool)>,
+    /// Aider `.aider.chat.history.md` path per live process, so history matches `--chat-history-file`.
+    aider_paths: HashMap<u32, PathBuf>,
+    /// Last `(state, last_message, since)` seen for each Aider process so non-turn writes
+    /// (`> Commit …`, `/add`, …) don't bump `state_since` and trigger repeat notifications.
+    aider_since: HashMap<u32, AiderSince>,
     /// Handle numbers stay with an agent for its whole life; a new agent takes the lowest free one.
     handles: HashMap<u32, (Kind, usize)>,
     opencode_cache: HashMap<u32, ((u64, u64), SessionStatus)>,
@@ -41,6 +46,12 @@ pub struct Scanner {
     recent: Option<(std::time::Instant, Vec<crate::apps::Recent>)>,
 }
 
+struct AiderSince {
+    state: Option<State>,
+    last_message: Option<String>,
+    since: Option<u64>,
+}
+
 #[derive(PartialEq)]
 enum HistoryStamp {
     File(Kind, PathBuf, u64, u64, std::time::SystemTime),
@@ -54,9 +65,18 @@ fn is_helper(kind: Kind, args: &[String]) -> bool {
         Kind::Claude => (&["daemon", "mcp"], &["--bg-pty-host", "--bg-spare", "--chrome-native-host", "-p", "--print"]),
         Kind::Codex => (&["exec", "e", "mcp", "mcp-server", "app-server", "login", "logout", "proto"], &[]),
         Kind::Opencode => (&["serve", "run", "mcp"], &[]),
+        Kind::Aider => (&[], &["-m", "--msg", "--message", "-f", "--message-file"]),
         _ => (&["mcp", "serve", "exec", "run", "login"], &["-p", "--print", "--prompt"]),
     };
-    args.first().is_some_and(|a| subcommands.contains(&a.as_str())) || args.iter().any(|a| flags.contains(&a.as_str()))
+    args.first().is_some_and(|a| subcommands.contains(&a.as_str()))
+        || args.iter().any(|a| {
+            flags.contains(&a.as_str())
+                || (kind == Kind::Aider
+                    && (a.starts_with("--message=")
+                        || a.starts_with("--msg=")
+                        || a.starts_with("--message-file=")
+                        || ((a.starts_with("-m") || a.starts_with("-f")) && a.len() > 2 && !a.starts_with("--"))))
+        })
 }
 
 const INTERPRETERS: [&str; 5] = ["node", "bun", "deno", "python", "uv"];
@@ -190,6 +210,8 @@ impl Scanner {
             transcripts: Transcripts::default(),
             claude_paths: HashMap::new(),
             codex_paths: HashMap::new(),
+            aider_paths: HashMap::new(),
+            aider_since: HashMap::new(),
             handles: HashMap::new(),
             opencode_cache: HashMap::new(),
             goose_cache: HashMap::new(),
@@ -238,6 +260,8 @@ impl Scanner {
         self.transcripts.forget_pids(&[live.clone(), children].concat());
         self.claude_paths.retain(|pid, _| live.contains(pid));
         self.codex_paths.retain(|pid, _| live.contains(pid));
+        self.aider_paths.retain(|pid, _| live.contains(pid));
+        self.aider_since.retain(|pid, _| live.contains(pid));
         self.handles.retain(|pid, (kind, _)| agents.iter().any(|(p, k)| p.pid == *pid && k == kind));
         self.opencode_cache.retain(|pid, _| live.contains(pid));
         self.goose_cache.retain(|pid, _| live.contains(pid));
@@ -358,6 +382,7 @@ impl Scanner {
         self.app_handles.retain(|id, _| ids.contains(id));
         self.transcripts.prune_stale();
         hide_ambiguous(&mut out);
+        hide_ambiguous_aider(&mut out, &self.aider_paths);
         out
     }
 
@@ -491,6 +516,7 @@ impl Scanner {
                     .or_else(|| self.codex_paths.get(&agent.pid).map(|(p, _)| p.clone()))
                     .map(|p| (Kind::Codex, p)),
                 Kind::Muse => self.transcripts.muse_path_for_pid(agent.pid).map(|p| (Kind::Muse, p)),
+                Kind::Aider => self.aider_paths.get(&agent.pid).cloned().map(|p| (Kind::Aider, p)),
                 Kind::Pi | Kind::October | Kind::Gemini | Kind::Grok => {
                     let (cwd, start) = self.started.get(&agent.pid)?;
                     let path = if agent.kind == Kind::Gemini {
@@ -560,6 +586,7 @@ impl Scanner {
             Kind::Pi | Kind::October => crate::readers::pi::history(&path),
             Kind::Gemini => crate::readers::gemini::history(&path),
             Kind::Grok => crate::readers::grok::history(&path),
+            Kind::Aider => crate::readers::aider::history(&path),
             Kind::Muse => crate::readers::muse::history(&path),
             _ => crate::history::claude(&path),
         };
@@ -701,6 +728,25 @@ impl Scanner {
                     None => (Some(idle()), SessionMatch::None),
                 }
             }
+            Kind::Aider => {
+                let Some(cwd) = p.cwd.as_deref() else { return (None, SessionMatch::None) };
+                match crate::readers::aider::session_file(cwd, p.start_time, args) {
+                    Some((path, exact)) => {
+                        self.aider_paths.insert(p.pid, path.clone());
+                        let m = if exact { SessionMatch::Exact } else { SessionMatch::Guessed };
+                        let status = self.transcripts.cached(&path, crate::readers::aider::parse).map(|mut s| {
+                            self.stabilize_aider_since(p.pid, &mut s);
+                            s
+                        });
+                        found(status, m)
+                    }
+                    None => {
+                        self.aider_paths.remove(&p.pid);
+                        self.aider_since.remove(&p.pid);
+                        (Some(idle()), SessionMatch::None)
+                    }
+                }
+            }
             Kind::Opencode => {
                 // One database for every session: cache per (process, database change).
                 let (Some(stamp), Some(cwd)) = (crate::readers::opencode::stamp(), p.cwd.as_deref()) else {
@@ -738,6 +784,49 @@ impl Scanner {
                 (Some(status), m)
             }
             _ => (None, SessionMatch::None),
+        }
+    }
+
+    /// Keeps `status.since` unchanged when Aider appends non-turn lines (`> Commit …`, `/add`, …)
+    /// that leave the parsed state and last message identical.
+    pub(crate) fn stabilize_aider_since(&mut self, pid: u32, status: &mut SessionStatus) {
+        if let Some(prev) = self.aider_since.get(&pid)
+            && prev.state == status.state
+            && prev.last_message == status.last_message
+        {
+            status.since = prev.since;
+        } else {
+            self.aider_since
+                .insert(pid, AiderSince { state: status.state, last_message: status.last_message.clone(), since: status.since });
+        }
+    }
+}
+
+/// Two non-exact Aider processes in different subdirectories of the same repository share one root
+/// `.aider.chat.history.md`, so mark them ambiguous just like same-folder guesses.
+pub(crate) fn hide_ambiguous_aider(agents: &mut [Agent], paths: &HashMap<u32, PathBuf>) {
+    let mut shared: HashMap<&PathBuf, usize> = HashMap::new();
+    for a in agents.iter().filter(|a| a.kind == Kind::Aider && a.session_match != SessionMatch::Exact) {
+        if let Some(path) = paths.get(&a.pid) {
+            *shared.entry(path).or_default() += 1;
+        }
+    }
+    for a in agents.iter_mut() {
+        let crowded = a.kind == Kind::Aider
+            && a.session_match == SessionMatch::Guessed
+            && paths.get(&a.pid).is_some_and(|p| shared.get(p).copied().unwrap_or(0) > 1);
+        if crowded {
+            a.session_match = SessionMatch::Ambiguous;
+            a.state = State::Unknown;
+            a.state_since = None;
+            a.last_message = None;
+            a.question = None;
+            a.question_kind = None;
+            a.question_detail = None;
+            a.prompt_id = None;
+            a.choices = None;
+            a.title = None;
+            a.session_id = None;
         }
     }
 }

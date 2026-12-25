@@ -1253,6 +1253,10 @@ mod tests {
         let names = labels(&ctx, model, inputs, &mut view);
         assert!(names.iter().any(|l| l == "Ask"), "Send stays for a working Grok: {names:?}");
         assert!(!names.iter().any(|l| l == "Stop"), "no Stop for a working Grok: {names:?}");
+        model.agents[0].kind = AgentKind::new("aider");
+        let names = labels(&ctx, model, inputs, &mut view);
+        assert!(names.iter().any(|l| l == "Ask"), "Send stays for a working Aider: {names:?}");
+        assert!(!names.iter().any(|l| l == "Stop"), "no Stop for a working Aider: {names:?}");
         model.agents[0].kind = AgentKind::new("claude");
         let names = labels(&ctx, model, inputs, &mut view);
         assert!(names.iter().any(|l| l == "Stop"), "a working Claude still gets Stop: {names:?}");

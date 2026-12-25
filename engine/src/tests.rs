@@ -2257,6 +2257,193 @@ fn an_unreadable_session_file_is_a_failed_read() {
     assert!(crate::readers::pi::history(&dir.join("missing.jsonl")).is_none());
     assert!(crate::readers::gemini::history(&dir.join("missing.jsonl")).is_none());
     assert!(crate::readers::grok::history(&dir.join("missing.jsonl")).is_none());
+    assert!(crate::readers::aider::history(&dir.join("missing.md")).is_none());
+}
+
+#[test]
+fn aider_session_states_history_and_discovery() {
+    use crate::readers::aider;
+    let dir = temp_dir("aider");
+    let sub = dir.join("src");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::create_dir_all(&sub).unwrap();
+    let path = dir.join(".aider.chat.history.md");
+
+    // Header + consecutive startup notices with no blank lines between them -> Idle (no fake reply).
+    let header = "# aider chat started at 2026-12-25 00:30:00\n\n> Aider v0.86.1  \n> Main model: claude-sonnet-4  \n> Git repo: .git with 10 files  \n";
+    fs::write(&path, header).unwrap();
+    let s = aider::parse(&path, 100);
+    assert_eq!(s.state, Some(State::Idle));
+    assert_eq!(s.last_message, None);
+    assert_eq!(s.session_id.as_deref(), Some("aider-2026-12-25-00-30-00"));
+
+    // Local slash command with multiline notice (terminated by two trailing spaces) stays Idle.
+    let git_only = format!("{header}\n#### /git status  \n> On branch main\nnothing to commit, working tree clean  \n");
+    fs::write(&path, &git_only).unwrap();
+    let s = aider::parse(&path, 150);
+    assert_eq!(s.state, Some(State::Idle));
+    assert_eq!(s.last_message, None);
+
+    // User prompt -> Working + title.
+    let working = format!("{header}\n#### fix the parser  \n#### second line  \n");
+    fs::write(&path, &working).unwrap();
+    let s = aider::parse(&path, 200);
+    assert_eq!(s.state, Some(State::Working));
+    assert_eq!(s.title.as_deref(), Some("fix the parser"));
+    assert_eq!(s.last_message, None);
+
+    // Assistant reply with fenced `#### ` heading after a blank line + cost notice -> Waiting + full reply kept.
+    let waiting = format!(
+        "{working}\nFixed the parser in `lib.rs`.\n```md\nintro\n\n#### heading inside fence\n\n> quoted\n```\n\n> Tokens: 1.2k sent, 120 received.\nmultiline cost footer  \n"
+    );
+    fs::write(&path, &waiting).unwrap();
+    let s = aider::parse(&path, 300);
+    assert_eq!(s.state, Some(State::Waiting));
+    let expected_reply = "Fixed the parser in `lib.rs`.\n```md\nintro\n\n#### heading inside fence\n\n> quoted\n```";
+    assert_eq!(s.last_message.as_deref(), Some(expected_reply));
+
+    // (a) Empty Enter (`#### <blank>  `) after a reply keeps Waiting and that reply; no `<blank>` in title or chat.
+    let blank_enter = format!("{waiting}\n#### <blank>  \n");
+    fs::write(&path, &blank_enter).unwrap();
+    let s = aider::parse(&path, 305);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some(expected_reply));
+    assert_eq!(s.title.as_deref(), Some("fix the parser"));
+    let chat = aider::history(&path).unwrap();
+    assert!(chat.whole);
+    assert!(!chat.messages.iter().any(|m| m.text.contains("<blank>")));
+
+    // (b) `confirm_ask` group echo after a reply keeps Waiting and that reply.
+    let confirm_echo = format!(
+        "{waiting}\n> Add file to the chat? (Y)es/(N)o/(A)ll/(S)kip all/(D)on't ask again [Yes]: s  \n\n#### Add file to the chat? (Y)es/(N)o/(A)ll/(S)kip all/(D)on't ask again [Yes]: skip  \n"
+    );
+    fs::write(&path, &confirm_echo).unwrap();
+    let s = aider::parse(&path, 310);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some(expected_reply));
+
+    // (c) Multi-line edit failure notice with blank line inside adds no Aider message and keeps original reply.
+    let edit_err = format!(
+        "{waiting}\n> # 1 SEARCH/REPLACE block failed to match!\n\n## SearchReplaceNoExactMatch: This SEARCH block failed to match.\nDid you mean to match something else?  \n"
+    );
+    fs::write(&path, &edit_err).unwrap();
+    let s = aider::parse(&path, 315);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some(expected_reply));
+    let err_chat = aider::history(&path).unwrap();
+    assert_eq!(err_chat.messages.len(), 2);
+
+    // Automatic correction reply after a terminated `> Tokens:` notice is kept as the new last_message.
+    let corrected = format!("{waiting}\nCorrected the edge case too.\n");
+    fs::write(&path, &corrected).unwrap();
+    let s = aider::parse(&path, 320);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("Corrected the edge case too."));
+
+    // A reply opening with a Markdown blockquote (no trailing two spaces) is preserved as the reply,
+    // not swallowed as a multi-line notice.
+    let quoted_reply = format!("{header}\n#### explain  \n\n> quoted line\n\nHere is the explanation.\n\n> Tokens: 1k  \n");
+    fs::write(&path, &quoted_reply).unwrap();
+    let s = aider::parse(&path, 325);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("> quoted line\n\nHere is the explanation."));
+
+    // (d) Interrupted reply ending inside an open fence followed by a new prompt and closed-fence reply
+    // yields two user messages and two replies, with the second reply as last_message.
+    let interrupted =
+        format!("{header}\n#### write foo  \n\nPartial:\n```rs\nfn foo() {{\n\n#### try again  \n\nDone:\n```rs\nfn foo() {{}}\n```\n");
+    fs::write(&path, &interrupted).unwrap();
+    let s = aider::parse(&path, 330);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some("Done:\n```rs\nfn foo() {}\n```"));
+    let int_chat = aider::history(&path).unwrap();
+    assert_eq!(int_chat.messages.len(), 4);
+    assert_eq!(int_chat.messages[0].text, "write foo");
+    assert_eq!(int_chat.messages[1].text, "Partial:\n```rs\nfn foo() {");
+    assert_eq!(int_chat.messages[2].text, "try again");
+    assert_eq!(int_chat.messages[3].text, "Done:\n```rs\nfn foo() {}\n```");
+
+    // Local slash command with multiline notice does not overwrite last_message or stick on Working.
+    let slash = format!("{waiting}\n#### /git status  \n> On branch main\nnothing to commit  \n");
+    fs::write(&path, &slash).unwrap();
+    let s = aider::parse(&path, 350);
+    assert_eq!(s.state, Some(State::Waiting));
+    assert_eq!(s.last_message.as_deref(), Some(expected_reply));
+
+    // `/ask <prompt>` echoes `<prompt>` when Aider invokes the model -> Working.
+    let ask = format!("{slash}\n#### /ask how does auth work?  \n\n#### how does auth work?  \n");
+    fs::write(&path, &ask).unwrap();
+    assert_eq!(aider::parse(&path, 400).state, Some(State::Working));
+
+    // (e) Scanner-level `state_since` stabilization: appending `> Commit ...  ` and `/add` leaves
+    // `state_since` unchanged, while a new reply updates it.
+    let mut scan = scanner::Scanner::new();
+    fs::write(&path, &waiting).unwrap();
+    let mut s1 = aider::parse(&path, 1_000);
+    scan.stabilize_aider_since(77, &mut s1);
+    assert_eq!(s1.since, Some(1_000));
+
+    let with_commit = format!("{waiting}\n> Commit abc123 msg  \n");
+    fs::write(&path, &with_commit).unwrap();
+    let mut s2 = aider::parse(&path, 2_000);
+    scan.stabilize_aider_since(77, &mut s2);
+    assert_eq!(s2.since, Some(1_000), "`> Commit` must not bump state_since");
+
+    let with_add = format!("{with_commit}\n#### /add x.py  \n> Added x.py to the chat  \n");
+    fs::write(&path, &with_add).unwrap();
+    let mut s3 = aider::parse(&path, 3_000);
+    scan.stabilize_aider_since(77, &mut s3);
+    assert_eq!(s3.since, Some(1_000), "local `/add` must not bump state_since");
+
+    let with_new_reply = format!("{with_add}\n#### next  \n\nSecond reply.\n");
+    fs::write(&path, &with_new_reply).unwrap();
+    let mut s4 = aider::parse(&path, 4_000);
+    scan.stabilize_aider_since(77, &mut s4);
+    assert_eq!(s4.since, Some(4_000), "a new reply updates state_since");
+
+    // Session file discovery: git root from subdir (guessed) and explicit `--chat-history-file` (exact).
+    assert_eq!(aider::session_file(&sub, 0, &[]), Some((path.canonicalize().unwrap(), false)));
+    let custom = dir.join("custom.md");
+    fs::write(&custom, header).unwrap();
+    assert_eq!(
+        aider::session_file(&sub, 0, &["--chat-history-file".into(), custom.to_string_lossy().into_owned()]),
+        Some((custom.clone(), true))
+    );
+
+    // (f) Interactive aider is classified; headless `-m`, `--msg`, `--message`, `-f`, `--message-file` (and attached forms) are excluded.
+    assert_eq!(scanner::classify(&proc(&["aider"])), Some(Kind::Aider));
+    assert_eq!(scanner::classify(&proc(&["python3", "/usr/local/bin/aider", "--model", "sonnet"])), Some(Kind::Aider));
+    for headless in [
+        &["aider", "-m", "fix tests"][..],
+        &["aider", "-mhi"][..],
+        &["aider", "--msg", "hi"][..],
+        &["aider", "--msg=hi"][..],
+        &["aider", "--message=fix tests"][..],
+        &["aider", "-f", "msg.txt"][..],
+        &["aider", "-fmsg.txt"][..],
+        &["aider", "--message-file=msg.txt"][..],
+    ] {
+        assert_eq!(scanner::classify(&proc(headless)), None, "expected headless: {headless:?}");
+    }
+
+    // Two guessed Aider processes in different subdirs sharing the same root log become Ambiguous,
+    // including a third subdir process when two root processes were already marked Ambiguous.
+    let mut a1 = agent_for(10, 1, Some("ttys001"));
+    a1.kind = Kind::Aider;
+    a1.cwd = Some("/repo/a".into());
+    a1.session_match = crate::model::SessionMatch::Ambiguous;
+    let mut a2 = agent_for(20, 1, Some("ttys002"));
+    a2.kind = Kind::Aider;
+    a2.cwd = Some("/repo/b".into());
+    a2.session_match = crate::model::SessionMatch::Guessed;
+    a2.state = State::Waiting;
+    a2.last_message = Some("hi".into());
+    let mut agents = vec![a1, a2];
+    let paths = std::collections::HashMap::from([(10, path.clone()), (20, path.clone())]);
+    scanner::hide_ambiguous_aider(&mut agents, &paths);
+    assert_eq!(agents[1].session_match, crate::model::SessionMatch::Ambiguous);
+    assert_eq!(agents[1].state, State::Unknown);
+    assert_eq!(agents[1].last_message, None);
 }
 
 #[test]

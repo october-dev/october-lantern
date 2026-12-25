@@ -1,5 +1,5 @@
-//! Session readers for OpenCode, Pi (and the October harness, a Pi fork), Gemini CLI, Goose, Grok
-//! and Muse. Like the Claude Code and Codex readers, these only read the agents' own files.
+//! Session readers for OpenCode, Pi (and the October harness, a Pi fork), Gemini CLI, Goose, Grok,
+//! Aider and Muse. Like the Claude Code and Codex readers, these only read the agents' own files.
 //!
 //! None of these keeps its session file open, so a running process is matched to its session by
 //! working directory and start time.
@@ -1214,6 +1214,298 @@ pub mod muse {
                     }
                 }
                 _ => {}
+            }
+        }
+        Some(Chat { messages: keep_recent(out), whole })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Aider: `.aider.chat.history.md` in the git root or working folder (or `--chat-history-file`).
+// Each session starts with `# aider chat started at YYYY-MM-DD HH:MM:SS`. User prompts are written
+// as `#### ...` lines before calling the LLM; Aider's own tool/info notices are blockquotes
+// (`> ...`); assistant replies are plain markdown blocks written when the LLM finishes.
+
+pub mod aider {
+    use super::*;
+
+    const HEADER_PREFIX: &str = "# aider chat started at ";
+
+    fn explicit_history_file(cwd: &Path, args: &[String]) -> Option<PathBuf> {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let value =
+                if arg == "--chat-history-file" { iter.next().map(String::as_str) } else { arg.strip_prefix("--chat-history-file=") };
+            if let Some(raw) = value.filter(|v| !v.is_empty()) {
+                let p = PathBuf::from(raw);
+                return Some(if p.is_absolute() { p } else { cwd.join(p) });
+            }
+        }
+        None
+    }
+
+    fn default_history_file(cwd: &Path) -> Option<PathBuf> {
+        let resolved = resolved(cwd);
+        let direct = resolved.join(".aider.chat.history.md");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        for dir in resolved.ancestors().skip(1) {
+            if dir.join(".git").exists() {
+                let candidate = dir.join(".aider.chat.history.md");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                break;
+            }
+        }
+        None
+    }
+
+    /// Returns `(path, exact)` when a history file exists and has been modified since the process
+    /// started (with a 60s clock-skew grace window, or any file when `started_secs == 0`).
+    pub fn session_file(cwd: &Path, started_secs: u64, args: &[String]) -> Option<(PathBuf, bool)> {
+        let (path, exact) = match explicit_history_file(cwd, args) {
+            Some(p) if p.is_file() => (p, true),
+            Some(_) => return None,
+            None => (default_history_file(cwd)?, false),
+        };
+        let min_ms = started_secs.saturating_sub(60) * 1000;
+        if started_secs == 0 || mtime_ms(&path).is_some_and(|m| m >= min_ms) { Some((path, exact)) } else { None }
+    }
+
+    fn current_session(text: &str) -> (Option<String>, &str) {
+        let needle = format!("\n{HEADER_PREFIX}");
+        let start = text.rfind(&needle).map(|i| i + 1).or_else(|| text.starts_with(HEADER_PREFIX).then_some(0));
+        let Some(pos) = start else { return (None, text) };
+        let slice = &text[pos..];
+        let first_line = slice.lines().next().unwrap_or("");
+        let stamp = first_line.strip_prefix(HEADER_PREFIX).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let body = slice.split_once('\n').map_or("", |(_, rest)| rest);
+        (stamp, body)
+    }
+
+    /// Returns true for `#### ` lines Aider writes that are not real user prompts:
+    /// empty Enter (`#### <blank>`) and `confirm_ask`'s group-preference echo.
+    fn is_non_prompt_user_line(text: &str) -> bool {
+        text == "<blank>" || text.contains(" (Y)es/(N)o")
+    }
+
+    /// Slash commands (`/add`, `/git`, `/ask`, …) are local commands; chat commands like `/ask q`
+    /// echo `q` as a separate `#### q  ` prompt when Aider invokes the model.
+    fn starts_llm_turn(user_text: &str) -> bool {
+        let trimmed = user_text.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('/') && !is_non_prompt_user_line(trimmed)
+    }
+
+    enum Block {
+        User(String),
+        Agent(String),
+    }
+
+    /// Parses a CommonMark fence opener (3+ backticks with no backticks in the info string, or 3+ tildes).
+    fn fence_open(trimmed: &str) -> Option<(char, usize)> {
+        let ch = trimmed.chars().next()?;
+        if ch != '`' && ch != '~' {
+            return None;
+        }
+        let len = trimmed.chars().take_while(|&c| c == ch).count();
+        if len < 3 {
+            return None;
+        }
+        if ch == '`' && trimmed[len..].contains('`') {
+            return None;
+        }
+        Some((ch, len))
+    }
+
+    /// True when `trimmed` closes an open fence `(ch, open_len)` per CommonMark.
+    fn fence_close(trimmed: &str, ch: char, open_len: usize) -> bool {
+        let len = trimmed.chars().take_while(|&c| c == ch).count();
+        len >= open_len && trimmed[len..].trim().is_empty()
+    }
+
+    /// Aider's `user_input` writes `#### <line>  ` (every prompt line ends with two spaces).
+    fn is_aider_prompt_line(line: &str) -> bool {
+        (line.starts_with("#### ") || line == "####") && line.ends_with("  ")
+    }
+
+    /// Aider's `tool_output` writes `> <first line>` and terminates the record with two trailing spaces.
+    fn is_aider_record_in_fence(line: &str) -> bool {
+        is_aider_prompt_line(line) || (line.starts_with("> ") && line.ends_with("  "))
+    }
+
+    /// True when a `> ` line without trailing two spaces is closed by a line ending in two spaces
+    /// before the next Aider record (`#### …  ` or a blank-line-preceded `> …`) or EOF.
+    /// Distinguishes multi-line `tool_output` notices from Markdown blockquotes inside AI replies.
+    fn notice_has_terminator(lines: &[&str], start: usize) -> bool {
+        let mut prev_blank = false;
+        for &line in &lines[start + 1..] {
+            if prev_blank && (is_aider_prompt_line(line) || line.starts_with("> ")) {
+                return false;
+            }
+            if line.ends_with("  ") {
+                return true;
+            }
+            prev_blank = line.trim().is_empty();
+        }
+        false
+    }
+
+    fn parse_blocks(session_body: &str) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        let mut user_lines: Vec<String> = Vec::new();
+        let mut agent_lines: Vec<String> = Vec::new();
+        // True while skipping a multi-line `> ...` Aider notice (from `tool_output`) until its
+        // terminating line ending in two spaces.
+        let mut in_notice = false;
+        // True immediately after a finished notice so consecutive startup banners (`> Aider …  \n> Main model …  `)
+        // with no blank line between them are all recognized as notices.
+        let mut after_notice = false;
+        let mut code_fence: Option<(char, usize)> = None;
+        let mut prev_blank = true;
+
+        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>| {
+            if !lines.is_empty() {
+                let text = lines.join("\n").trim().to_string();
+                lines.clear();
+                if !text.is_empty() && !is_non_prompt_user_line(&text) {
+                    blocks.push(Block::User(text));
+                }
+            }
+        };
+        let flush_agent = |blocks: &mut Vec<Block>, lines: &mut Vec<String>| {
+            if !lines.is_empty() {
+                let text = lines.join("\n").trim().to_string();
+                lines.clear();
+                if !text.is_empty() {
+                    blocks.push(Block::Agent(text));
+                }
+            }
+        };
+
+        let raw_lines: Vec<&str> = session_body.lines().map(|l| l.trim_end_matches('\r')).collect();
+        for (idx, &line) in raw_lines.iter().enumerate() {
+            let trimmed = line.trim_start();
+
+            if let Some((ch, len)) = code_fence {
+                if fence_close(trimmed, ch, len) {
+                    code_fence = None;
+                    agent_lines.push(line.to_string());
+                    prev_blank = false;
+                    continue;
+                }
+                if prev_blank && is_aider_record_in_fence(line) {
+                    // Interrupted reply (Ctrl+C inside a fenced block): end the open fence at the
+                    // next Aider record so parsing stays append-stable and never swallows prompts.
+                    code_fence = None;
+                    flush_agent(&mut blocks, &mut agent_lines);
+                } else {
+                    agent_lines.push(line.to_string());
+                    prev_blank = line.trim().is_empty();
+                    continue;
+                }
+            }
+
+            if in_notice {
+                if prev_blank && is_aider_prompt_line(line) {
+                    in_notice = false;
+                    after_notice = false;
+                } else {
+                    if line.ends_with("  ") {
+                        in_notice = false;
+                        after_notice = true;
+                    }
+                    prev_blank = line.trim().is_empty();
+                    continue;
+                }
+            }
+
+            if let Some(rest) = line.strip_prefix("#### ") {
+                flush_agent(&mut blocks, &mut agent_lines);
+                let cleaned = rest.strip_suffix("  ").unwrap_or(rest);
+                user_lines.push(cleaned.to_string());
+                prev_blank = false;
+                after_notice = false;
+            } else if line == "####" {
+                flush_agent(&mut blocks, &mut agent_lines);
+                user_lines.push(String::new());
+                prev_blank = false;
+                after_notice = false;
+            } else if line.starts_with("> ")
+                && (prev_blank || after_notice || !user_lines.is_empty())
+                && (line.ends_with("  ") || notice_has_terminator(&raw_lines, idx))
+            {
+                flush_user(&mut blocks, &mut user_lines);
+                flush_agent(&mut blocks, &mut agent_lines);
+                in_notice = !line.ends_with("  ");
+                after_notice = line.ends_with("  ");
+                prev_blank = false;
+            } else if line.trim().is_empty() {
+                flush_user(&mut blocks, &mut user_lines);
+                if !agent_lines.is_empty() {
+                    agent_lines.push(String::new());
+                }
+                prev_blank = true;
+                after_notice = false;
+            } else {
+                flush_user(&mut blocks, &mut user_lines);
+                if let Some((ch, len)) = fence_open(trimmed) {
+                    code_fence = Some((ch, len));
+                }
+                agent_lines.push(line.to_string());
+                prev_blank = false;
+                after_notice = false;
+            }
+        }
+        flush_user(&mut blocks, &mut user_lines);
+        flush_agent(&mut blocks, &mut agent_lines);
+        blocks
+    }
+
+    pub fn parse(path: &Path, mtime: u64) -> SessionStatus {
+        let mut status = SessionStatus { since: Some(mtime), ..Default::default() };
+        let Some(tail) = read_range(path, true, TAIL_BYTES) else { return status };
+        let (stamp, body) = current_session(&tail);
+        if let Some(s) = stamp {
+            status.session_id = Some(format!("aider-{}", s.replace([' ', ':'], "-")));
+        }
+        let mut state = State::Idle;
+        let mut last_message: Option<String> = None;
+        for block in parse_blocks(body) {
+            match block {
+                Block::User(text) => {
+                    if starts_llm_turn(&text) {
+                        if status.title.is_none() {
+                            let first = text.lines().next().unwrap_or(&text);
+                            status.title = Some(truncate(first, 80));
+                        }
+                        state = State::Working;
+                        last_message = None;
+                    }
+                }
+                Block::Agent(text) => {
+                    state = State::Waiting;
+                    last_message = Some(truncate(&text, MESSAGE_CHARS));
+                }
+            }
+        }
+        status.state = Some(state);
+        if state == State::Waiting {
+            status.last_message = last_message;
+        }
+        status
+    }
+
+    pub fn history(path: &Path) -> Option<Chat> {
+        let tail = read_range(path, true, crate::history::TAIL_BYTES)?;
+        let (stamp, body) = current_session(&tail);
+        let whole = stamp.is_some();
+        let mut out = Vec::new();
+        for (i, block) in parse_blocks(body).into_iter().enumerate() {
+            match block {
+                Block::User(text) => push(&mut out, Role::User, &text, None, Some(format!("aider-{i}"))),
+                Block::Agent(text) => push(&mut out, Role::Agent, &text, None, Some(format!("aider-{i}"))),
             }
         }
         Some(Chat { messages: keep_recent(out), whole })

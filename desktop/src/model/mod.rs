@@ -30,6 +30,7 @@ impl AgentKind {
     pub const CODEX: &str = "codex";
     pub const GROK: &str = "grok";
     pub const GOOSE: &str = "goose";
+    pub const AIDER: &str = "aider";
     /// Every agent Lantern supports, in the order New Session lists them.
     pub const SUPPORTED: [&str; 18] = [
         "claude", "codex", "gemini", "opencode", "pi", "october", "grok", "cursor", "copilot", "qwen", "goose", "aider", "amp", "kimi",
@@ -263,12 +264,12 @@ impl Agent {
     pub fn is_live(&self) -> bool {
         self.live.unwrap_or(true)
     }
-    /// Whether Stop is offered: it sends Escape, which neither Grok nor Goose takes as cancel
-    /// (both stop a turn on Ctrl+C), so Lantern never offers Stop for them — and never says it
+    /// Whether Stop is offered: it sends Escape, which Grok, Goose and Aider don't take as cancel
+    /// (they stop a turn on Ctrl+C), so Lantern never offers Stop for them — and never says it
     /// stopped one. Both the button and the action read this.
     pub fn stoppable(&self) -> bool {
         let kind = self.kind.as_str();
-        kind != AgentKind::GROK && kind != AgentKind::GOOSE
+        kind != AgentKind::GROK && kind != AgentKind::GOOSE && kind != AgentKind::AIDER
     }
     pub fn session_ambiguous(&self) -> bool {
         self.session_match.as_deref() == Some("ambiguous")
