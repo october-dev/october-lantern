@@ -25,10 +25,15 @@ with tempfile.TemporaryDirectory(prefix="lantern smoke-") as folder:
     args_file = folder / "args.json"
     # A harmless interactive fixture. No real AI agent receives any test instructions.
     fake.write_text(
-        "#!/usr/bin/python3\nimport sys,pathlib,json\n"
-        f"pathlib.Path({str(args_file)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        "#!/usr/bin/python3\nimport sys,os,json\n"
+        # Renamed into place: the checks below poll these files and must never read one half-written.
+        "def put(path, text):\n"
+        " tmp = path + '.' + str(os.getpid())\n"
+        " with open(tmp, 'w') as f: f.write(text)\n"
+        " os.replace(tmp, path)\n"
+        f"put({str(args_file)!r}, json.dumps(sys.argv[1:]))\n"
         "for line in sys.stdin:\n"
-        f" pathlib.Path({str(received)!r}).write_text(line)\n"
+        f" put({str(received)!r}, line)\n"
     )
     fake.chmod(0o700)
     # Named bash: the engine reads the login environment only from shells it knows (zsh, bash, fish).
