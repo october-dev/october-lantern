@@ -701,9 +701,7 @@ impl Lantern {
         self.track_tasks();
     }
 
-    /// Stop (Swift `Assistant.stop`): Lantern's answer ends where it is; a working agent gets
-    /// Escape, as in its terminal, and stays open for what you say next. Never a Grok or Goose:
-    /// Escape doesn't stop them, so they get no Stop and no "Stopped" claim.
+    /// Stop Lantern's own answer or send Escape to a stoppable working agent.
     pub(super) fn stop_assistant(&mut self) {
         if self.model.assistant.asking {
             self.asking.generation.fetch_add(1, Ordering::SeqCst);
@@ -714,10 +712,10 @@ impl Lantern {
             }
             return;
         }
-        let Some(agent_id) = self.model.assistant_agent().filter(|a| a.state == AgentState::Working && a.stoppable()).map(|a| a.id.clone())
-        else {
+        let Some(agent) = self.model.assistant_agent().filter(|a| a.state == AgentState::Working && a.stoppable()) else {
             return;
         };
+        let agent_id = agent.id.clone();
         if let Some(id) = self.request(json!({"type": "keys", "agentId": agent_id, "keys": ["Escape"]})) {
             self.pending.insert(id, Pending::Stop { agent_id });
         }
@@ -1333,13 +1331,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_sends_no_escape_to_a_working_grok_or_goose() {
-        for kind in ["grok", "goose"] {
+    fn stop_sends_no_escape_to_a_working_grok_goose_or_copilot() {
+        for kind in ["grok", "goose", "copilot"] {
             let mut lantern = lantern(&["claude"]);
             with_running_task(&mut lantern);
             lantern.model.agents.iter_mut().find(|a| a.id == "claude:9:9").unwrap().kind = AgentKind::new(kind);
             lantern.stop_assistant();
             assert!(lantern.pending.values().all(|p| !matches!(p, Pending::Stop { .. })), "no Escape for {kind}");
+            assert!(lantern.pending.values().all(|p| !matches!(p, Pending::Focus { .. })), "no focus redirect for {kind}");
             assert!(lantern.model.toast.is_none(), "no Stopped toast for {kind}");
         }
     }

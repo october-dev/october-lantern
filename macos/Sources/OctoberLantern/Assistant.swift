@@ -392,7 +392,7 @@ final class Assistant: ObservableObject {
     }
 
     /// What Stop would stop: Lantern's own answer while it comes in, else the conversation's agent
-    /// while it works — except Grok and Goose, which Escape doesn't stop.
+    /// while it works — except Grok, Goose and Copilot, which Escape doesn't stop.
     var stoppable: Bool {
         if asking { return true }
         guard let agent = activeAgent, agent.state == .working else { return false }
@@ -400,7 +400,8 @@ final class Assistant: ObservableObject {
     }
 
     /// Stop: Lantern's answer ends where it is; a working agent gets Escape and stays open for
-    /// what you say next. Never a Grok or Goose: Escape doesn't stop them, so Lantern won't claim it did.
+    /// what you say next. Never Grok, Goose or Copilot: Escape doesn't stop them, so Lantern won't
+    /// claim it did.
     func stop() {
         if asking {
             task?.cancel()
@@ -1772,7 +1773,7 @@ struct AskBox: View {
                         .frame(width: 28, height: 28)
                         .background(Circle().fill(Theme.amber))
                 }
-                .buttonStyle(.plain).help(assistant.asking ? "Stop Lantern's answer" : "Stop @\(assistant.activeAgent?.handle ?? "the agent")")
+                .buttonStyle(.plain).help(stopHelp)
                 .accessibilityLabel("Stop")
             } else {
                 Button { assistant.submit() } label: {
@@ -1792,6 +1793,13 @@ struct AskBox: View {
     /// box, Send stays, so you can tell a working agent more.
     private var showsStop: Bool {
         assistant.stoppable && assistant.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && assistant.attachments.isEmpty
+    }
+
+    /// What the Stop button does: Lantern's own answer, or a working agent.
+    private var stopHelp: String {
+        if assistant.asking { return "Stop Lantern's answer" }
+        guard let agent = assistant.activeAgent else { return "Stop the agent" }
+        return "Stop @\(agent.handle)"
     }
 
     private var placeholder: String {
