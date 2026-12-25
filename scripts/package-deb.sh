@@ -146,7 +146,9 @@ Architecture: $DEB_ARCH
 Maintainer: October Lantern <hey@october.dev>
 Homepage: https://lantern.october.dev
 Installed-Size: $INSTALLED_SIZE
-Depends: $LIBC_DEP, libgcc-s1, libgl1, libwayland-client0, libx11-6, libxcursor1, libxi6, libxkbcommon-x11-0, libxrandr2, tmux, xdg-utils
+Depends: $LIBC_DEP, libegl1, libgcc-s1, libgl1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0, libxrandr2, tmux, xdg-desktop-portal, xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde | xdg-desktop-portal-lxqt, xdg-utils, xz-utils
+Recommends: libsecret-tools
+Suggests: gnome-shell-extension-appindicator, pipewire-bin, xwayland
 Description: Little light that glows when an AI coding agent needs you
  October Lantern watches local AI coding agents across terminals and
  shows when an agent is working or waiting for your reply, with quick

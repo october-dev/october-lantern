@@ -132,17 +132,33 @@ into a Debian/Ubuntu `.deb` (`october-lantern_<version>_<deb-arch>.deb` plus `.s
 rebuilding from source. The desktop entry template lives at
 `linux/deb/dev.october.lantern.desktop`.
 
+**Do not publish a `.deb` built from 0.6.22.** Use the example below for local validation only.
+Publish the first package from a released Linux bundle that delegates updates and removal to the
+package manager (#19, #53).
+
+In 0.6.22, automatic updates are on by default. Lantern checks about 30 seconds after launch and
+then daily. It installs a newer release under `$XDG_DATA_HOME/october-lantern/releases/<tag>-<id>/`
+(normally under `~/.local/share`) and restarts into it when idle. Its user launcher takes priority
+over the packaged launcher. Open at login moves to the new copy when enabled. Removing or purging
+the package leaves that copy and its launcher behind.
+
+Settings › Uninstall can remove hooks, credentials, data and settings before failing to trash the
+root-owned application directory. Use `apt` to remove the package. Turn off hooks and Open at login
+first if you want those integrations removed.
+
+Download the tarball and its `.sha256` from the same versioned release into `build/`. Verify the
+checksum before packaging. Use the release number without the `v` prefix. On a Debian or Ubuntu
+build host, have `dpkg-deb` and `readelf` (binutils) available. The script doesn't run the bundled
+programs. Installing the result needs at least the detected `libc6` (2.43 for the 0.6.22 build,
+available on Ubuntu 26.04).
+
 ```sh
-scripts/package-deb.sh --tarball build/October-Lantern-linux-x86_64.tar.gz --version 0.6.22
+(cd build && sha256sum -c October-Lantern-linux-x86_64.tar.gz.sha256) &&
+  scripts/package-deb.sh --tarball build/October-Lantern-linux-x86_64.tar.gz --version 0.6.22
 ```
 
-**In-app updater and uninstall note.** Lantern's built-in updater currently writes new releases
-into `~/.local/share/october-lantern/releases/<version>/` and rewrites
-`~/.local/share/applications/dev.october.lantern.desktop`, which shadows the package-managed
-`/usr/share/applications/dev.october.lantern.desktop` without touching `/usr/lib/october-lantern/`.
-Settings → Uninstall also tries to trash the running app directory, which is root-owned in a `.deb`
-install. Until a package-managed switch disables in-app updates and uninstall (tracked on #19),
-`.deb` users should update and remove Lantern through `apt`/`dpkg`.
+For a later release, update the version in both examples and repeat validation. Until an APT
+repository exists, users install each newer `.deb` themselves.
 
 ### Layout and metadata
 
@@ -151,17 +167,39 @@ install. Until a package-managed switch disables in-app updates and uninstall (t
 | Bundle directory | `/usr/lib/october-lantern/` (keeps `lantern-engine`, `october-bus`, icon, licenses, and GNOME extension beside `october-lantern`) |
 | Launcher symlink | `/usr/bin/october-lantern` → `../lib/october-lantern/october-lantern` |
 | Desktop entry & icon | `/usr/share/applications/dev.october.lantern.desktop`, `/usr/share/pixmaps/dev.october.lantern.png` |
-| `Depends` | `libc6` (minimum version detected from the tarball's ELF binaries), `libgcc-s1`, `libgl1`, `libwayland-client0`, `libx11-6`, `libxcursor1`, `libxi6`, `libxkbcommon-x11-0`, `libxrandr2`, `tmux` (session launching), `xdg-utils` (`xdg-open` for browser sign-in and links) |
+| `Depends` | `libc6` (minimum version detected from the tarball's ELF binaries), `libegl1`, `libgcc-s1`, `libgl1`, `libwayland-client0`, `libwayland-egl1`, `libx11-6`, `libx11-xcb1`, `libxcursor1`, `libxi6`, `libxkbcommon-x11-0`, `libxrandr2`, `tmux` (session launching), `xdg-desktop-portal` and `xdg-desktop-portal-gtk \| xdg-desktop-portal-gnome \| xdg-desktop-portal-kde \| xdg-desktop-portal-lxqt` (New Session needs an active FileChooser provider), `xdg-utils` (`xdg-open` for browser sign-in and links), `xz-utils` (October Harness uses `xz-utils` to unpack Node.js) |
+| `Recommends` | `libsecret-tools` (`secret-tool` and an unlocked Secret Service keyring allow Lantern to remember sign-in and personal AI keys) |
+| `Suggests` | `gnome-shell-extension-appindicator` (enable for the GNOME tray), `pipewire-bin` (`pw-record` for dictation, which also needs Whisper), `xwayland` (edge pill on Wayland) |
 
-### Validate on a clean Debian/Ubuntu container
+### Validate on a clean Debian or Ubuntu system
+
+For the 0.6.22 example, use a disposable Ubuntu 26.04 amd64 container with `build/` available. Run
+the following as root in the container. Check the architecture, version and dependency fields and
+confirm the engine reports the same version as the package.
 
 ```sh
-lintian --display-info build/october-lantern_<version>_amd64.deb
-sudo apt-get install -y ./build/october-lantern_<version>_amd64.deb
-desktop-file-validate /usr/share/applications/dev.october.lantern.desktop
+set -e
+deb=./build/october-lantern_0.6.22_amd64.deb
+(cd build && sha256sum -c october-lantern_0.6.22_amd64.deb.sha256)
+dpkg-deb -I "$deb"
+apt-get update
+apt-get install -y "$deb"
 /usr/bin/october-lantern --check-sidecar
-sudo apt-get purge -y october-lantern
+apt-get install -y lintian desktop-file-utils
+desktop-file-validate /usr/share/applications/dev.october.lantern.desktop
+apt-get purge -y october-lantern
+lintian --display-info "$deb"
 ```
+
+Confirm that the launcher symlink, bundle directory, desktop entry and pixmaps icon are gone after
+removal. Review the complete Lintian output, including any errors inherited from the prebuilt
+binaries.
+
+Before publishing, launch the candidate from the app menu on a clean desktop profile. Confirm the
+edge pill and tray icon. With no agents running or remembered folders, open New Session from a
+terminal context, choose a project folder and start a session. Test first-time October Harness
+setup and saved sign-in across a restart. Confirm that the candidate directs updates and removal to
+the package manager.
 
 ## Windows code signing (Azure Artifact Signing)
 
