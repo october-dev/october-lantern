@@ -126,12 +126,14 @@ pub fn worker(emit: fn(&Value)) -> std::sync::mpsc::SyncSender<Command> {
             }
         };
         let mut previous = routines.last_tick().unwrap_or_else(Utc::now);
+        let mut sent = Value::Null;
         loop {
             let command = match rx.recv_timeout(std::time::Duration::from_secs(15)) {
                 Ok(c) => Some(c),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                 Err(_) => break,
             };
+            let commanded = command.is_some();
             if let Some(command) = command {
                 let (id, result) = match command {
                     Command::Save { request_id, id, revision, draft } => {
@@ -157,13 +159,27 @@ pub fn worker(emit: fn(&Value)) -> std::sync::mpsc::SyncSender<Command> {
                 eprintln!("Lantern routines: {e:#}");
             }
             previous = now;
-            match routines.snapshot() {
-                Ok(items) => emit(&json!({"type":"routines","items":items})),
-                Err(e) => emit(&json!({"type":"routines","items":[],"error":format!("{e:#}")})),
+            if news(&mut sent, event(routines.snapshot()), commanded) {
+                emit(&sent);
             }
         }
     });
     tx
+}
+
+fn event(snapshot: Result<Value>) -> Value {
+    match snapshot {
+        Ok(items) => json!({"type":"routines","items":items}),
+        Err(e) => json!({"type":"routines","items":[],"error":format!("{e:#}")}),
+    }
+}
+
+/// Whether to send this event: it differs from the last one sent, or a command was just handled.
+/// A command always gets one, because the main loop's "busy" reply may have replaced the app's list.
+fn news(sent: &mut Value, event: Value, commanded: bool) -> bool {
+    let changed = event != *sent;
+    *sent = event;
+    changed || commanded
 }
 
 impl Routines {
@@ -423,10 +439,13 @@ impl Routines {
                 }
             }
         }
-        self.db
-            .lock()
-            .unwrap()
-            .execute("INSERT INTO routine_clock VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET tick=excluded.tick", [at.timestamp_millis()])?;
+        // Only an enabled routine needs the clock to move, and each move is a synced disk write. The
+        // row itself is always there, so a routine saved just before a crash still gets its missed run.
+        self.db.lock().unwrap().execute(
+            "INSERT INTO routine_clock VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET tick=excluded.tick
+             WHERE EXISTS(SELECT 1 FROM routines WHERE enabled)",
+            [at.timestamp_millis()],
+        )?;
         Ok(())
     }
 }
@@ -570,5 +589,166 @@ mod tests {
         r.change(&id, 1, "pause").unwrap();
         assert!(r.change(&id, 1, "delete").is_err());
         assert!(r.admit(&id, 2, "next", "d", at).unwrap().is_none());
+    }
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    /// A routine in the state a test needs, as if last changed at `changed`.
+    fn routine(r: &Routines, draft: Draft, enabled: bool, changed: DateTime<Utc>) -> String {
+        let id = r.save(None, None, draft).unwrap();
+        r.db.lock()
+            .unwrap()
+            .execute("UPDATE routines SET enabled=?2,changed=?3 WHERE id=?1", params![id, enabled, changed.timestamp_millis()])
+            .unwrap();
+        id
+    }
+
+    fn runs(r: &Routines) -> Vec<String> {
+        let db = r.db.lock().unwrap();
+        let mut q = db.prepare("SELECT state FROM routine_runs").unwrap();
+        q.query_map([], |row| row.get(0)).unwrap().map(|s| s.unwrap()).collect()
+    }
+
+    fn with_cards(name: &str, test: impl FnOnce(&Path, &crate::cards::Cards)) {
+        let path = std::env::temp_dir().join(format!("lantern-routine-{name}-{}.db", uuid::Uuid::new_v4()));
+        let cards = crate::cards::Cards::open(&path).unwrap();
+        test(&path, &cards);
+        drop(cards);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_clock_is_saved_once_when_no_routine_is_enabled() {
+        for paused in [false, true] {
+            with_cards("still", |path, _| {
+                let r = Routines::open(path).unwrap();
+                let first = at("2027-02-01T12:00:00Z");
+                if paused {
+                    routine(&r, draft(), false, first);
+                }
+                assert_eq!(r.last_tick(), None);
+                r.tick(first, first).unwrap();
+                assert_eq!(r.last_tick(), Some(first));
+                r.tick(at("2027-02-01T12:00:15Z"), first).unwrap();
+                assert_eq!(r.last_tick(), Some(first), "paused: {paused}");
+            });
+        }
+    }
+
+    #[test]
+    fn an_enabled_routine_moves_the_clock_every_tick_even_without_its_folder() {
+        for missing in [false, true] {
+            with_cards("moving", |path, _| {
+                let r = Routines::open(path).unwrap();
+                let mut previous = at("2027-02-01T12:00:00Z");
+                routine(&r, draft(), false, previous);
+                let id = routine(&r, draft(), true, previous);
+                if missing {
+                    let mut gone = draft();
+                    gone.cwd = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()).to_string_lossy().into();
+                    let text = serde_json::to_string(&gone).unwrap();
+                    r.db.lock().unwrap().execute("UPDATE routines SET draft=?2 WHERE id=?1", params![id, text]).unwrap();
+                }
+                for now in ["2027-02-01T12:00:15Z", "2027-02-01T12:00:30Z", "2027-02-01T12:00:45Z"] {
+                    r.tick(at(now), previous).unwrap();
+                    previous = at(now);
+                    assert_eq!(r.last_tick(), Some(previous), "folder missing: {missing}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn an_old_clock_never_records_runs_from_before_a_routine_changed() {
+        for change in ["create", "enable", "edit"] {
+            with_cards("old-clock", |path, _| {
+                let r = Routines::open(path).unwrap();
+                let old = Utc::now() - chrono::Duration::days(10);
+                r.tick(old, old).unwrap();
+                match change {
+                    "create" => {
+                        r.create(&uuid::Uuid::new_v4().to_string(), draft()).unwrap();
+                    }
+                    "enable" => {
+                        let id = routine(&r, draft(), false, old);
+                        r.change(&id, 1, "enable").unwrap();
+                    }
+                    _ => {
+                        let id = routine(&r, draft(), true, old);
+                        r.save(Some(&id), Some(1), draft()).unwrap();
+                    }
+                }
+                let changed: i64 = r.db.lock().unwrap().query_row("SELECT changed FROM routines", [], |row| row.get(0)).unwrap();
+                r.tick(DateTime::from_timestamp_millis(changed).unwrap(), r.last_tick().unwrap()).unwrap();
+                assert!(runs(&r).is_empty(), "{change}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_routine_saved_just_before_a_crash_still_gets_its_missed_run() {
+        with_cards("crash", |path, _| {
+            let r = Routines::open(path).unwrap();
+            let idle = at("2027-02-01T12:00:00Z");
+            r.tick(idle, idle).unwrap();
+            routine(&r, draft(), true, at("2027-02-01T12:00:05Z"));
+            drop(r);
+            // The engine stopped before its next tick and came back after the 01:30 run was due.
+            let r = Routines::open(path).unwrap();
+            let now = at("2027-02-02T12:00:00Z");
+            let previous = r.last_tick().unwrap_or(now);
+            r.tick(now, previous).unwrap();
+            r.tick(at("2027-02-02T12:00:15Z"), now).unwrap();
+            assert_eq!(runs(&r), ["missed"]);
+        });
+    }
+
+    #[test]
+    fn a_paused_routine_still_closes_its_live_run_and_reports_it() {
+        with_cards("paused-run", |path, cards| {
+            let r = Routines::open(path).unwrap();
+            let id = r.save(None, None, draft()).unwrap();
+            let operation = uuid::Uuid::new_v4().to_string();
+            let now = Utc::now();
+            assert!(r.admit(&id, 1, "manual:1", &operation, now).unwrap().is_some());
+            let (launch, _) = cards.register(Kind::October, Path::new(&draft().cwd), "Fixture", None, Some(&operation)).unwrap();
+            r.receipt(&operation, Ok(crate::launch::Launched { session: None, bus_problem: None, launch: Some(launch.clone()) })).unwrap();
+            r.change(&id, 1, "pause").unwrap();
+            r.tick(now, now).unwrap();
+            let mut sent = Value::Null;
+            assert!(news(&mut sent, event(r.snapshot()), false));
+            assert_eq!(sent["items"][0]["lastRun"]["state"], "running");
+            cards.session_stopped(&launch).unwrap();
+            r.tick(now, now).unwrap();
+            assert!(news(&mut sent, event(r.snapshot()), false));
+            assert_eq!(sent["items"][0]["lastRun"]["state"], "closed");
+        });
+    }
+
+    #[test]
+    fn the_event_is_sent_when_it_changes_or_after_a_command() {
+        let item = |next: Value, last: Value, error: Value| event(Ok(json!([{"id":"a","nextRun":next,"lastRun":last,"error":error}])));
+        let failed = || event(Err(anyhow::anyhow!("disk I/O error")));
+        let mut sent = Value::Null;
+        assert!(news(&mut sent, event(Ok(json!([]))), false), "the first is sent, even empty");
+        assert!(!news(&mut sent, event(Ok(json!([]))), false));
+        assert!(news(&mut sent, event(Ok(json!([]))), true));
+        for changed in [
+            item(json!("t1"), Value::Null, Value::Null),
+            item(json!("t2"), Value::Null, Value::Null),
+            item(json!("t2"), json!({"state":"running"}), Value::Null),
+            item(json!("t2"), json!({"state":"closed"}), Value::Null),
+            item(json!("t2"), json!({"state":"closed"}), json!("Choose an existing project folder")),
+        ] {
+            assert!(news(&mut sent, changed.clone(), false), "{changed}");
+            assert_eq!(sent, changed);
+            assert!(!news(&mut sent, changed.clone(), false), "{changed}");
+        }
+        let list = sent.clone();
+        assert!(news(&mut sent, failed(), false));
+        assert!(!news(&mut sent, failed(), false));
+        assert!(news(&mut sent, list, false), "the list returns after an error");
     }
 }
