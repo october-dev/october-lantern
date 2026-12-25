@@ -15,4 +15,12 @@ cleanup() {
 }
 trap cleanup EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/build/target}"
-cargo test --locked --manifest-path desktop/Cargo.toml native_x11_overlay -- --ignored --test-threads=1
+if ! cargo test --locked --manifest-path desktop/Cargo.toml native_x11_overlay -- --ignored --test-threads=1; then
+  # The test needs both. Say whether they were still running, and what they printed.
+  for name in openbox:"$wm_pid" compositor:"$compositor_pid"; do
+    if kill -0 "${name#*:}" 2>/dev/null; then state=running; else state='not running'; fi
+    echo "${name%%:*} was $state. Its log:" >&2
+    cat "$logs/${name%%:*}.log" >&2
+  done
+  exit 1
+fi

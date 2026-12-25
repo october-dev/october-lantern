@@ -1,6 +1,7 @@
 # The Windows gate: engine and desktop format, lints and tests. CI runs it on every push; on
 # macOS and Linux, scripts/check.sh is the gate.
-#   pwsh scripts/check.ps1
+#   pwsh scripts/check.ps1 [-Crate engine|desktop]     (both without -Crate; CI runs them side by side)
+param([ValidateSet('engine', 'desktop')] [string[]] $Crate = @('engine', 'desktop'))
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 # One target folder for both crates, as on Linux.
@@ -17,9 +18,9 @@ $engineVersion = & $versionOf 'engine'
 $desktopVersion = & $versionOf 'desktop'
 if ($engineVersion -ne $desktopVersion) { throw "desktop/Cargo.toml is $desktopVersion but engine/Cargo.toml is $engineVersion; give both the same version" }
 
-foreach ($crate in 'engine', 'desktop') {
-    Write-Host "==> $crate"
-    Push-Location (Join-Path $Root $crate)
+foreach ($name in $Crate) {
+    Write-Host "==> $name"
+    Push-Location (Join-Path $Root $name)
     try {
         Invoke-Cargo @('fmt', '--all', '--', '--check')
         Invoke-Cargo @('clippy', '--all-targets', '--locked', '--', '-D', 'warnings')

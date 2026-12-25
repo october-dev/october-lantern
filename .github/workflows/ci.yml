@@ -1,21 +1,44 @@
 name: CI
 
+# Pull requests are checked once per push, on the merge result. Branches without a pull request can
+# be checked by running this workflow by hand.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
+# A new push replaces the pull request's previous run. Every push to main runs to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Only main saves build caches (save-if below). A pull request's copy can be read by that pull
+# request alone, and those copies filled the 10 GB quota and evicted the ones every branch reads.
 jobs:
+  # The only macOS job a pull request needs. GitHub is short of Apple silicon runners for public
+  # repositories: a job that misses one waits in 5-minute steps and is cancelled after about 15.
+  # So this one also renders the Mac half of the `screens` artifact (#23).
   check:
     # The app needs the macOS 26 SDK (Xcode 26).
     runs-on: macos-26
+    timeout-minutes: 30
+    outputs:
+      ui: ${{ steps.ui.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Select the newest Xcode
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
       - name: Checks (engine fmt, clippy, tests; app build and tests; script syntax)
@@ -24,36 +47,99 @@ jobs:
         run: |
           cargo build --locked --manifest-path engine/Cargo.toml
           python3 scripts/smoke-local-cards.py
+      - name: Does this pull request touch the Mac or desktop UI?
+        id: ui
+        run: scripts/ci-ui-changed.sh >> "$GITHUB_OUTPUT"
+      - name: Render the Mac screens
+        if: steps.ui.outputs.changed == 'true'
+        run: |
+          BIN="$(cd macos && swift build --show-bin-path)/OctoberLantern"
+          "$BIN" --snapshot "${{ github.workspace }}/screens-mac"
+      - uses: actions/upload-artifact@v4
+        if: steps.ui.outputs.changed == 'true'
+        with:
+          name: screens-mac
+          path: screens-mac/
+          if-no-files-found: error
 
   linux:
+    name: linux (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [engine, desktop]
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/build/target
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # One crate per cache: the action drops every dependency the listed crate does not use, so two
+      # crates sharing a target folder lost most of each other's.
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            engine -> ../build/target
-            desktop -> ../build/target
+          workspaces: ${{ matrix.crate }} -> ../build/target
+          key: ${{ matrix.crate }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Linux runtime dependencies
-        run: sudo apt-get update && sudo apt-get install -y tmux sqlite3 libgl1 libxkbcommon0 libwayland-client0 zsh fish xvfb openbox xcompmgr
-      - name: Check Rust engine and desktop
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/build/target
-        run: scripts/check.sh
+        run: sudo apt-get update && sudo apt-get install -y tmux sqlite3 libgl1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 zsh fish xvfb openbox xcompmgr
+      - name: Check
+        run: scripts/check.sh ${{ matrix.crate }}
+      - name: Native Show me overlay (isolated X11 desktop)
+        if: matrix.crate == 'desktop'
+        run: xvfb-run -a -s '-screen 0 1280x800x24 +extension Composite' bash scripts/check-show-overlay-x11.sh
+      - name: Does this pull request touch the Mac or desktop UI?
+        id: ui
+        if: matrix.crate == 'desktop'
+        run: scripts/ci-ui-changed.sh >> "$GITHUB_OUTPUT"
+      - name: Render the Linux screens
+        if: steps.ui.outputs.changed == 'true'
+        run: |
+          cargo build --locked --manifest-path desktop/Cargo.toml
+          xvfb-run -a -s '-screen 0 1600x2400x24' python3 scripts/screens-side-by-side.py render "$CARGO_TARGET_DIR/debug/lantern-desktop" screens-linux
+      - uses: actions/upload-artifact@v4
+        if: steps.ui.outputs.changed == 'true'
+        with:
+          name: screens-linux
+          path: screens-linux/
+          if-no-files-found: error
+
+  linux-app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/build/target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/app-cache
+      - name: Install Linux runtime dependencies
+        run: sudo apt-get update && sudo apt-get install -y tmux sqlite3 libgl1 libxkbcommon0 libwayland-client0 zsh fish
       - name: Build and verify the sidecar protocol
         run: scripts/build-app.sh --debug
       - name: Local card, routine, guide and app-access protocol smoke
         run: python3 scripts/smoke-local-cards.py build/linux/lantern-engine
       - name: Test procfs discovery and safe tmux delivery
         run: python3 scripts/smoke-linux.py
-      - name: Native Show me overlay (isolated X11 desktop)
-        run: xvfb-run -a -s '-screen 0 1280x800x24 +extension Composite' bash scripts/check-show-overlay-x11.sh
+      - name: Leave only dependencies in the saved cache
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          find build/target -mindepth 2 -maxdepth 3 -name '*lantern*' -exec rm -rf {} +
 
   windows:
+    name: windows (${{ matrix.crate }})
     runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [engine, desktop]
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\build\target
     steps:
@@ -63,16 +149,28 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            engine -> ../build/target
-            desktop -> ../build/target
+          workspaces: ${{ matrix.crate }} -> ../build/target
+          key: ${{ matrix.crate }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check
+        run: pwsh -File scripts/check.ps1 -Crate ${{ matrix.crate }}
+      - name: Native Show me overlay (click-through, focus and global click observation)
+        if: matrix.crate == 'desktop'
+        run: cargo test --locked --manifest-path desktop/Cargo.toml native_windows_overlay -- --ignored --test-threads=1
+
+  windows-app:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\build\target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/app-cache
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27'
-      - name: Check Rust engine and desktop
-        run: pwsh -File scripts/check.ps1
-      - name: Native Show me overlay (click-through, focus and global click observation)
-        run: cargo test --locked --manifest-path desktop/Cargo.toml native_windows_overlay -- --ignored --test-threads=1
+          cache: false
       - name: Build the release app and verify the sidecar protocol
         run: pwsh -File scripts/build-windows.ps1
       - name: Bundle October Bus
@@ -104,3 +202,33 @@ jobs:
             build/October-Lantern-whisper-windows-x86_64.zip.sha256
             build/October-Lantern-windows-x86_64-setup.exe
             build/October-Lantern-windows-x86_64-setup.exe.sha256
+      - name: Leave only dependencies in the saved cache
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          find build/target -mindepth 2 -maxdepth 3 -name '*lantern*' -exec rm -rf {} +
+
+  # #23: every PR touching the Mac or desktop UI gets a `screens` artifact with the
+  # same surfaces rendered on both, side by side, for a ten-second parity scan.
+  # A pixel diff isn't the goal (fonts differ); layout, spacing and wording are.
+  screens:
+    needs: [check, linux]
+    if: needs.check.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: screens-mac
+          path: screens-mac
+      - uses: actions/download-artifact@v4
+        with:
+          name: screens-linux
+          path: screens-linux
+      - name: Build the side-by-side page
+        run: python3 scripts/screens-side-by-side.py page screens-mac screens-linux screens
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screens
+          path: screens/

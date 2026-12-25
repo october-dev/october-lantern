@@ -69,3 +69,9 @@ windows-sys = { version = "0.61", features = [
 # Explorer, the taskbar and Task Manager.
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "=0.1.31", default-features = false }
+
+# The interface tests draw real frames on the CPU, and nearly all of that time is spent in egui and
+# resvg. Optimizing only the dependencies takes those tests from minutes to seconds; this crate
+# still builds quickly with full debug checks. Release builds are unaffected.
+[profile.dev.package."*"]
+opt-level = 1
