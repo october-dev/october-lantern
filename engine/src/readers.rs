@@ -1433,6 +1433,8 @@ pub mod aider {
         let mut buf = Vec::new();
         let mut offset = 0u64;
         let mut code_fence: Option<(char, usize)> = None;
+        let mut inner_fence: Option<(char, usize)> = None;
+        let mut fenced_header: Option<(u64, String)> = None;
         let mut last_header: Option<(u64, String)> = None;
         let mut last_clear: Option<u64> = None;
         while offset < limit {
@@ -1448,8 +1450,25 @@ pub mod aider {
             let line = String::from_utf8_lossy(raw);
             let trimmed = line.trim_start();
             if let Some((ch, len)) = code_fence {
-                if fence_close(trimmed, ch, len) || is_cancel_record_line(&line) {
+                if let Some((ich, ilen)) = inner_fence {
+                    if fence_close(trimmed, ich, ilen) {
+                        inner_fence = None;
+                    }
+                } else if fence_close(trimmed, ch, len) {
                     code_fence = None;
+                    fenced_header = None;
+                } else if is_cancel_record_line(&line) {
+                    if let Some(h) = fenced_header.take() {
+                        last_header = Some(h);
+                        last_clear = None;
+                    }
+                    code_fence = None;
+                } else if let Some(stamp) = is_header_line(&line) {
+                    fenced_header = Some((line_off, stamp.to_string()));
+                } else if fenced_header.is_some()
+                    && let Some(f) = fence_open(trimmed)
+                {
+                    inner_fence = Some(f);
                 }
             } else if let Some(stamp) = is_header_line(&line) {
                 last_header = Some((line_off, stamp.to_string()));
@@ -1458,6 +1477,12 @@ pub mod aider {
                 last_clear = Some(line_off);
             } else if let Some(fence) = fence_open(trimmed) {
                 code_fence = Some(fence);
+            }
+        }
+        if let Some((hoff, stamp)) = fenced_header {
+            last_header = Some((hoff, stamp));
+            if last_clear.is_some_and(|c| c < hoff) {
+                last_clear = None;
             }
         }
         let boundary = last_clear.or_else(|| last_header.as_ref().map(|(o, _)| *o));
