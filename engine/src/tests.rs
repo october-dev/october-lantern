@@ -2906,6 +2906,22 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
     assert_eq!(st.title.as_deref(), Some("show spaced log"));
     assert!(st.last_message.as_deref().unwrap().contains("Example with blanks:"));
 
+    // B1d: Two sample headers separated by a blank line inside one fenced block must stay intact.
+    let fenced_two_headers = concat!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n",
+        "#### compare logs  \n\n",
+        "Two sample runs:\n\n",
+        "```markdown\n",
+        "# aider chat started at 2026-12-25 10:05:00\n\n",
+        "# aider chat started at 2026-12-25 10:06:00\n",
+        "```\n",
+    );
+    fs::write(&log, fenced_two_headers).unwrap();
+    let st = aider::parse(&log, 350);
+    assert_eq!(st.state, Some(State::Waiting));
+    assert_eq!(st.title.as_deref(), Some("compare logs"));
+    assert!(st.last_message.as_deref().unwrap().contains("Two sample runs:"));
+
     // B4a: Streamed reasoning longer than card preview (> 2000 chars) followed by a short final answer.
     let long_thought = "step ".repeat(600);
     let streamed_default = format!(

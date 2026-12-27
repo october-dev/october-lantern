@@ -1346,8 +1346,6 @@ pub mod aider {
                 if fence_close(trimmed, ich, ilen) {
                     inner_fence = None;
                 }
-            } else if is_header_line(line).is_some() {
-                break;
             } else if fence_close(trimmed, outer_ch, outer_len) {
                 bare_outer_closes += 1;
             } else if let Some(f) = fence_open(trimmed) {
