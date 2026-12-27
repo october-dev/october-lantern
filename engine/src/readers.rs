@@ -1335,10 +1335,7 @@ pub mod aider {
             let line = segment.strip_suffix('\r').unwrap_or(segment);
             let trimmed = line.trim_start();
             if let Some((ch, len)) = code_fence {
-                if fence_close(trimmed, ch, len) {
-                    code_fence = None;
-                    prev_blank = false;
-                } else if (prev_blank && is_aider_record_in_fence(line)) || is_cancel_record_line(line) {
+                if fence_close(trimmed, ch, len) || (prev_blank && is_aider_record_in_fence(line)) || is_cancel_record_line(line) {
                     code_fence = None;
                     prev_blank = false;
                 } else {
