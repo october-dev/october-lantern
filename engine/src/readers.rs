@@ -1437,6 +1437,7 @@ pub mod aider {
         offset: u64,
         fence: Option<(char, usize)>,
         reasoning: Option<ReasoningCloser>,
+        architect: bool,
     }
 
     #[derive(Default)]
@@ -1454,6 +1455,7 @@ pub mod aider {
         headers: Vec<(u64, String)>,
         last_clear: Option<u64>,
         in_architect: bool,
+        architect_at_boundary: bool,
         checkpoints: Vec<Checkpoint>,
     }
 
@@ -1475,6 +1477,7 @@ pub mod aider {
             self.headers.clear();
             self.last_clear = None;
             self.in_architect = false;
+            self.architect_at_boundary = false;
             self.checkpoints.clear();
         }
 
@@ -1549,9 +1552,11 @@ pub mod aider {
                             self.headers.push((off, stamp));
                             self.last_clear = None;
                             self.in_architect = false;
+                            self.architect_at_boundary = false;
                         }
                         BoundaryCandidate::Clear(off) => {
                             self.last_clear = Some(off);
+                            self.architect_at_boundary = self.in_architect;
                         }
                     }
                 }
@@ -1570,7 +1575,12 @@ pub mod aider {
             for (idx, &(line_off, line)) in lines.iter().enumerate() {
                 let next_checkpoint = self.checkpoints.last().map(|c| c.offset + Self::CHECKPOINT_STEP).unwrap_or(0);
                 if line_off >= next_checkpoint && self.fenced_candidates.is_empty() {
-                    self.checkpoints.push(Checkpoint { offset: line_off, fence: self.code_fence, reasoning: self.in_reasoning });
+                    self.checkpoints.push(Checkpoint {
+                        offset: line_off,
+                        fence: self.code_fence,
+                        reasoning: self.in_reasoning,
+                        architect: self.in_architect,
+                    });
                 }
                 let trimmed = line.trim_start();
 
@@ -1621,8 +1631,12 @@ pub mod aider {
                                     self.headers.push((off, stamp));
                                     self.last_clear = None;
                                     self.in_architect = false;
+                                    self.architect_at_boundary = false;
                                 }
-                                BoundaryCandidate::Clear(off) => self.last_clear = Some(off),
+                                BoundaryCandidate::Clear(off) => {
+                                    self.last_clear = Some(off);
+                                    self.architect_at_boundary = self.in_architect;
+                                }
                             }
                         }
                         self.prev_blank = false;
@@ -1659,6 +1673,7 @@ pub mod aider {
                     self.headers.push((line_off, stamp.to_string()));
                     self.last_clear = None;
                     self.in_architect = false;
+                    self.architect_at_boundary = false;
                     self.prev_blank = false;
                 } else if line.starts_with("> ") && line.ends_with("  ") {
                     let body = line.strip_prefix("> ").unwrap_or("").trim();
@@ -1667,6 +1682,7 @@ pub mod aider {
                     }
                     if is_clear_notice(body) {
                         self.last_clear = Some(line_off);
+                        self.architect_at_boundary = self.in_architect;
                     }
                     self.prev_blank = false;
                 } else if is_aider_prompt_line(line) {
@@ -1697,27 +1713,28 @@ pub mod aider {
             }
         }
 
-        /// Recovers the exact `(code_fence, in_reasoning)` state at `target_offset` by stepping
-        /// forward from the nearest 256 KiB checkpoint `<= target_offset`.
-        fn state_at(&self, path: &Path, target_offset: u64) -> (Option<(char, usize)>, Option<ReasoningCloser>) {
-            let (start_off, mut fence, mut reasoning) = match self.checkpoints.partition_point(|c| c.offset <= target_offset) {
-                0 => (0, None, None),
+        /// Recovers the exact `(code_fence, in_reasoning, in_architect)` state at `target_offset`
+        /// by stepping forward from the nearest 256 KiB checkpoint `<= target_offset`.
+        fn state_at(&self, path: &Path, target_offset: u64) -> (Option<(char, usize)>, Option<ReasoningCloser>, bool) {
+            let (start_off, mut fence, mut reasoning, mut architect) = match self.checkpoints.partition_point(|c| c.offset <= target_offset)
+            {
+                0 => (0, None, None, false),
                 i => {
                     let c = self.checkpoints[i - 1];
-                    (c.offset, c.fence, c.reasoning)
+                    (c.offset, c.fence, c.reasoning, c.architect)
                 }
             };
             if start_off >= target_offset {
-                return (fence, reasoning);
+                return (fence, reasoning, architect);
             }
-            let Ok(mut f) = fs::File::open(path) else { return (fence, reasoning) };
+            let Ok(mut f) = fs::File::open(path) else { return (fence, reasoning, architect) };
             if f.seek(SeekFrom::Start(start_off)).is_err() {
-                return (fence, reasoning);
+                return (fence, reasoning, architect);
             }
             let to_read = (target_offset - start_off) as usize;
             let mut buf = vec![0u8; to_read];
             if f.read_exact(&mut buf).is_err() {
-                return (fence, reasoning);
+                return (fence, reasoning, architect);
             }
             let text = String::from_utf8_lossy(&buf);
             for segment in text.split('\n') {
@@ -1737,6 +1754,25 @@ pub mod aider {
                     if fence_close(trimmed, ch, len) || is_cancel_record_line(line) {
                         fence = None;
                     }
+                } else if is_header_line(line).is_some() {
+                    architect = false;
+                } else if line.starts_with("> ") && line.ends_with("  ") {
+                    if line.contains("architect edit format") {
+                        architect = true;
+                    }
+                } else if is_aider_prompt_line(line) {
+                    let body = line.strip_prefix("#### ").unwrap_or("").strip_suffix("  ").unwrap_or("").trim();
+                    if body == "/architect" || body.starts_with("/architect ") || body == "/chat-mode architect" {
+                        architect = true;
+                    } else if body == "/code"
+                        || body.starts_with("/code ")
+                        || body == "/ask"
+                        || body.starts_with("/ask ")
+                        || body == "/chat-mode code"
+                        || body == "/chat-mode ask"
+                    {
+                        architect = false;
+                    }
                 } else if let Some((closer, rest)) = enter_reasoning(line) {
                     if find_reasoning_close(rest, closer).is_none() {
                         reasoning = Some(closer);
@@ -1745,7 +1781,7 @@ pub mod aider {
                     fence = Some(f);
                 }
             }
-            (fence, reasoning)
+            (fence, reasoning, architect)
         }
     }
 
@@ -2135,12 +2171,13 @@ pub mod aider {
                 Some(nl) => (raw_off + (nl + 1) as u64, &raw_text[nl + 1..]),
                 None => (raw_off + raw_text.len() as u64, ""),
             };
-            return Some(parse_blocks(body_offset, Some(b), true, index.in_architect, None, None, body));
+            return Some(parse_blocks(body_offset, Some(b), true, index.architect_at_boundary, None, None, body));
         }
         let (actual_off, text) = read_from(path, window_start, window_start > 0)?;
         let whole = boundary.is_none() && actual_off == 0;
-        let (initial_fence, initial_reasoning) = if actual_off > 0 { index.state_at(path, actual_off) } else { (None, None) };
-        Some(parse_blocks(actual_off, boundary, whole, index.in_architect, initial_fence, initial_reasoning, &text))
+        let (initial_fence, initial_reasoning, initial_architect) =
+            if actual_off > 0 { index.state_at(path, actual_off) } else { (None, None, false) };
+        Some(parse_blocks(actual_off, boundary, whole, initial_architect, initial_fence, initial_reasoning, &text))
     }
 
     pub fn parse_meta_indexed(index: &mut AiderLogIndex, path: &Path, mtime: u64) -> ParsedStatus {
