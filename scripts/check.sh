@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The gate every change must pass: engine format, lints and tests; the app's build and tests; and
-# shell syntax. release.sh runs it before building, and CI runs it on every push.
+# shell syntax. release.sh runs it before building, and CI runs it on every pull request and push to main.
 #   scripts/check.sh            everything
 #   scripts/check.sh engine     only the engine crate (Linux CI runs the two crates side by side)
 #   scripts/check.sh desktop    everything but the engine crate

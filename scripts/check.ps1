@@ -1,5 +1,5 @@
-# The Windows gate: engine and desktop format, lints and tests. CI runs it on every push; on
-# macOS and Linux, scripts/check.sh is the gate.
+# The Windows gate: engine and desktop format, lints and tests. CI runs it on every pull request
+# and push to main; on macOS and Linux, scripts/check.sh is the gate.
 #   pwsh scripts/check.ps1 [-Crate engine|desktop]     (both without -Crate; CI runs them side by side)
 param([ValidateSet('engine', 'desktop')] [string[]] $Crate = @('engine', 'desktop'))
 $ErrorActionPreference = 'Stop'
