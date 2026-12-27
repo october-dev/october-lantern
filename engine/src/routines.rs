@@ -440,10 +440,11 @@ impl Routines {
             }
         }
         // Only an enabled routine needs the clock to move, and each move is a synced disk write. The
-        // row itself is always there, so a routine saved just before a crash still gets its missed run.
+        // row itself is always there, so a routine saved just before a crash still gets its missed run,
+        // and a time ahead of now (the system clock was set back) is brought back once so it can't hide it.
         self.db.lock().unwrap().execute(
             "INSERT INTO routine_clock VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET tick=excluded.tick
-             WHERE EXISTS(SELECT 1 FROM routines WHERE enabled)",
+             WHERE routine_clock.tick > excluded.tick OR EXISTS(SELECT 1 FROM routines WHERE enabled)",
             [at.timestamp_millis()],
         )?;
         Ok(())
@@ -681,6 +682,7 @@ mod tests {
                     }
                 }
                 let changed: i64 = r.db.lock().unwrap().query_row("SELECT changed FROM routines", [], |row| row.get(0)).unwrap();
+                assert!(changed > old.timestamp_millis(), "{change} must refresh `changed`");
                 r.tick(DateTime::from_timestamp_millis(changed).unwrap(), r.last_tick().unwrap()).unwrap();
                 assert!(runs(&r).is_empty(), "{change}");
             });
@@ -701,6 +703,29 @@ mod tests {
             let previous = r.last_tick().unwrap_or(now);
             r.tick(now, previous).unwrap();
             r.tick(at("2027-02-02T12:00:15Z"), now).unwrap();
+            assert_eq!(runs(&r), ["missed"]);
+        });
+    }
+
+    #[test]
+    fn a_clock_set_back_while_idle_still_records_the_missed_run() {
+        with_cards("set-back", |path, _| {
+            let r = Routines::open(path).unwrap();
+            r.tick(at("2027-02-02T02:00:00Z"), at("2027-02-02T02:00:00Z")).unwrap();
+            // The system clock is set back an hour while no routine is enabled.
+            r.tick(at("2027-02-02T01:00:00Z"), at("2027-02-02T02:00:00Z")).unwrap();
+            assert_eq!(r.last_tick(), Some(at("2027-02-02T01:00:00Z")));
+            r.tick(at("2027-02-02T01:00:15Z"), at("2027-02-02T01:00:00Z")).unwrap();
+            assert_eq!(r.last_tick(), Some(at("2027-02-02T01:00:00Z")));
+            let mut utc = draft();
+            utc.timezone = "UTC".into();
+            routine(&r, utc, true, at("2027-02-02T01:00:20Z"));
+            drop(r);
+            // The engine stopped before its next tick and came back after the 01:30 run was due.
+            let r = Routines::open(path).unwrap();
+            let previous = r.last_tick().unwrap();
+            r.tick(at("2027-02-02T01:32:00Z"), previous).unwrap();
+            r.tick(at("2027-02-02T01:32:15Z"), at("2027-02-02T01:32:00Z")).unwrap();
             assert_eq!(runs(&r), ["missed"]);
         });
     }
