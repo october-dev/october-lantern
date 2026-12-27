@@ -1285,14 +1285,13 @@ pub mod aider {
         }
     }
 
-    /// Whether a resolved header time could have been written at or after `start_time` (given the
-    /// current wall-clock `now_secs`, used to rule out the impossible future alternative during a
-    /// DST fall-back repeated hour). Returns `None` when the timezone/stamp is `HeaderTime::Unknown`.
+    /// Whether a resolved header time could have been written at or after `start_time` and not in
+    /// the future (`<= now_secs + 1`), ruling out both the future alternative during a DST
+    /// fall-back and older headers written in a different timezone that appear in the future.
+    /// Returns `None` when the timezone/stamp is `HeaderTime::Unknown`.
     pub fn instant_at_or_after(ht: &HeaderTime, start_time: u64, now_secs: i64) -> Option<bool> {
         let HeaderTime::Instants(ts) = ht else { return None };
-        let non_future: Vec<i64> = ts.iter().copied().filter(|&t| t <= now_secs + 1).collect();
-        let candidates = if non_future.is_empty() { ts.as_slice() } else { non_future.as_slice() };
-        Some(candidates.iter().any(|&t| t >= start_time as i64))
+        Some(ts.iter().any(|&t| t >= start_time as i64 && t <= now_secs + 1))
     }
 
     fn explicit_history_file(cwd: &Path, args: &[String]) -> Option<PathBuf> {
