@@ -346,31 +346,60 @@ final class QuestionAndSendTests: XCTestCase {
                      "no earlier read: Lantern can't tell which copy is this one")
     }
 
-    /// A reader without per-message timestamps (Aider): an Ask-launched task attaches once the
-    /// engine reports its new session, survives close/reopen, stays intact across `/clear` (new
-    /// source), and a routed follow-up with an earlier identical prompt still requires its baseline.
+    /// Aider omits per-message timestamps: a started Aider task attaches only when `read.source`
+    /// matches its launch-specific initial session (`baselineSource`, bound from `agent.sessionId`
+    /// before any `/clear`) and the prompt is not in `baseline`. Unrelated readers keep the strict
+    /// timestamp rule; earlier untimed copies and post-`/clear` first reads do not attach; placed
+    /// tasks survive close/reopen and `/clear`; routed follow-ups still require their baseline.
     func testUntimedStartedTaskAndClear() {
         let prompt = msg("aider-120", .user, "Make a poster", nil)
         let answer = msg("aider-160", .agent, "Poster ready.", nil)
-        let unattached = HistoryRead(messages: [prompt, answer], source: nil, complete: true)
-        XCTAssertNil(Assistant.keeping(unattached, in: started()).start, "without a session source, untimed messages don't attach")
-
         let sessionA = read([prompt, answer], "A")
-        let placed = Assistant.keeping(sessionA, in: started())
+
+        // Negative 1: unrelated reader (Claude) with an untimed copy must NOT attach, even with a source.
+        let claudeTask = started()
+        XCTAssertNil(Assistant.keeping(sessionA, in: claudeTask).start, "non-Aider started tasks keep strict timestamp ownership")
+
+        // Construct a genuine Aider started task.
+        var aiderTask = Assistant.TaskLink(kind: AgentKind.aider.rawValue, folder: "/tmp", prompt: "Make a poster", agentId: "aider:1:1")
+        aiderTask.startedAt = sent
+
+        // Negative 2: without launch-specific baselineSource, untimed messages don't attach.
+        XCTAssertNil(Assistant.keeping(sessionA, in: aiderTask).start, "without launch-specific source evidence, untimed messages don't attach")
+        let unattached = HistoryRead(messages: [prompt, answer], source: nil, complete: true)
+        XCTAssertNil(Assistant.keeping(unattached, in: aiderTask).start)
+
+        // Bind launch-specific initial session source ("A") from agent.sessionId.
+        aiderTask.baselineSource = "A"
+        aiderTask.baseline = []
+
+        // Negative 3: an earlier untimed copy from another session ("OLD") must NOT attach.
+        let earlierSession = read([msg("aider-10", .user, "Make a poster", nil), msg("aider-40", .agent, "Old poster.", nil)], "OLD")
+        XCTAssertNil(Assistant.keeping(earlierSession, in: aiderTask).start, "earlier session's untimed copy must not attach")
+
+        // Negative 4: a first read after `/clear` (new source "B" != initial session "A") containing
+        // the same prompt must NOT attach, leaving the task unplaced.
+        let afterClearBeforeBind = read([msg("aider-300", .user, "Make a poster", nil), msg("aider-340", .agent, "Cleared poster.", nil)], "B")
+        XCTAssertNil(Assistant.keeping(afterClearBeforeBind, in: aiderTask).start, "post-/clear conversation must not bind an unplaced launch")
+
+        // Positive: successful launch in initial session "A", surviving close/reopen.
+        let placed = Assistant.keeping(sessionA, in: aiderTask)
         XCTAssertEqual(placed.start?.id, "aider-120")
         XCTAssertEqual(placed.source, "A")
         XCTAssertEqual(placed.transcript, [answer])
         XCTAssertEqual(Assistant.taskMessages(reopened(placed), live: nil), [answer], "survives close and reopen")
 
-        // `/clear` starts a new conversation source: original task keeps its answer untouched.
+        // `/clear` after successful placement starts a new source ("B"): original task stays intact.
         let cleared = read([], "B", complete: true)
         XCTAssertTrue(Assistant.movedOn(placed, source: cleared.source))
         XCTAssertEqual(Assistant.keeping(cleared, in: placed), placed)
 
-        // Routed send to the running agent after `/clear` with an earlier identical prompt.
+        // Routed follow-up to the running Aider after `/clear` with an earlier identical prompt.
         let oldCopy = msg("aider-300", .user, "Also add tests", nil)
         let oldReply = msg("aider-340", .agent, "Old tests.", nil)
-        var followUp = routed("Also add tests", at: 30)
+        var followUp = Assistant.TaskLink(kind: AgentKind.aider.rawValue, folder: "/tmp", prompt: "Also add tests", agentId: "aider:1:1")
+        followUp.sent = true
+        followUp.sentAt = sent.addingTimeInterval(30)
         followUp.baseline = ["aider-300", "aider-340"]
         followUp.baselineSource = "B"
         XCTAssertNil(Assistant.keeping(read([oldCopy, oldReply], "B"), in: followUp).start)

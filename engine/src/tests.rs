@@ -2648,28 +2648,106 @@ fn aider_ownership_boundaries_and_stable_ids() {
     assert_eq!(distinct[0].session_match, crate::model::SessionMatch::Exact);
     assert_eq!(distinct[1].session_match, crate::model::SessionMatch::Exact);
 
-    // Quick restart: scanning a newly started Aider before it writes its own header must not lock
-    // ownership to the previous run's header or mark the new run contested when its header lands.
+    // Quick restart: scanning a newly started Aider before it writes its own header must not publish
+    // the previous run's title/answer/Waiting state or lock ownership to the previous header.
+    let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let now_stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let old_stamp = (chrono::Local::now() - chrono::Duration::seconds(120)).format("%Y-%m-%d %H:%M:%S").to_string();
+
+    let mk_proc = |pid: u32, start: u64, cwd: &std::path::Path, cmd: Vec<String>| crate::procs::Proc {
+        pid,
+        ppid: Some(1),
+        start_time: start,
+        start_ms: start * 1000,
+        name: "aider".into(),
+        exe: None,
+        cmd,
+        cwd: Some(cwd.to_path_buf()),
+        tty: None,
+    };
+
     let mut scan = scanner::Scanner::new();
-    let s1 = format!("{header1}\n#### first  \n\nAnswer one.\n");
+    let s1 = format!("# aider chat started at {now_stamp}\n\n#### first  \n\nAnswer one.\n");
     fs::write(&root_log, &s1).unwrap();
-    let m1 = aider::parse_meta(&root_log, 100);
-    assert!(scan.check_aider_owner(400, &root_log, m1.header_offset, false));
+    // Process started 5s AFTER the file was written: neither guessed nor explicit may publish old Waiting/history.
+    let future_start = now_secs + 5;
+    let proc_guessed = mk_proc(400, future_start, &dir, vec!["aider".into()]);
+    let res_pre = scan.scan_aider_procs(std::slice::from_ref(&proc_guessed));
+    assert_eq!(res_pre[0].state, State::Idle, "quick restart must not publish prior run's Waiting state");
+    assert_eq!(res_pre[0].title, None);
+    assert_eq!(res_pre[0].last_message, None);
+    let h_pre = scan.history(&res_pre[0]).unwrap().unwrap();
+    assert!(h_pre.messages.is_empty() && h_pre.source.is_none(), "quick restart must not return prior run's history");
 
-    let s2 = format!("{s1}\n# aider chat started at 2026-12-25 02:05:00\n\n> Aider v0.86.1  \n\n#### oneshot  \n\nOne-shot answer.\n");
+    // Same pre-write rule applies to an explicit `--chat-history-file`.
+    let proc_explicit_pre =
+        mk_proc(402, future_start, &dir, vec!["aider".into(), "--chat-history-file".into(), explicit_a.to_string_lossy().into_owned()]);
+    fs::write(&explicit_a, &s1).unwrap();
+    let res_exp_pre = scan.scan_aider_procs(&[proc_explicit_pre]);
+    assert_eq!(res_exp_pre[0].state, State::Idle, "explicit history file must not publish prior run before first write");
+    assert!(scan.history(&res_exp_pre[0]).unwrap().unwrap().source.is_none());
+
+    // Once the restarted process writes its own header, it owns its session cleanly.
+    let s2 = format!("{s1}\n# aider chat started at {now_stamp}\n\n> Aider v0.86.1  \n\n#### fresh  \n\nFresh answer.\n");
     fs::write(&root_log, &s2).unwrap();
-    let m2 = aider::parse_meta(&root_log, 200);
-    assert_ne!(m1.header_offset, m2.header_offset);
-    assert!(scan.check_aider_owner(400, &root_log, m2.header_offset, true), "new process's own first header must not contest it");
+    let proc_restarted = crate::procs::Proc { start_time: now_secs, start_ms: now_secs * 1000, ..proc_guessed };
+    let res_post = scan.scan_aider_procs(std::slice::from_ref(&proc_restarted));
+    assert_eq!(res_post[0].state, State::Waiting);
+    assert_eq!(res_post[0].title.as_deref(), Some("fresh"));
+    assert_eq!(res_post[0].last_message.as_deref(), Some("Fresh answer."));
+    let h_post = scan.history(&res_post[0]).unwrap().unwrap();
+    assert_eq!(h_post.source, res_post[0].session_id, "initial conversation source must equal agent.session_id");
+    assert_eq!(h_post.messages.len(), 2);
 
-    // One-shot process appending a header while interactive Aider stays open marks the open PID contested.
-    assert!(scan.check_aider_owner(401, &root_log, m1.header_offset, true));
-    assert!(!scan.check_aider_owner(401, &root_log, m2.header_offset, true), "interactive Aider must not inherit one-shot header");
+    // One-shot header arriving BETWEEN last scan and `Scanner::history`: history catches it immediately.
+    let s3 = format!("{s2}\n# aider chat started at {now_stamp}\n\n> Aider v0.86.1  \n\n#### oneshot  \n\nOne-shot.\n");
+    fs::write(&root_log, &s3).unwrap();
+    assert!(scan.history(&res_post[0]).is_none(), "Scanner::history must withhold conversation when a new header arrives between scans");
+
+    // Both exit orders after interleaved turns on a shared log (and same-second starts):
+    // neither A nor B may inherit mixed turns after the other exits.
+    for (start_a, start_b, exit_a_first) in [(now_secs, now_secs + 1, true), (now_secs, now_secs + 1, false), (now_secs, now_secs, true)] {
+        let mut s = scanner::Scanner::new();
+        let pa = mk_proc(501, start_a, &dir, vec!["aider".into()]);
+        let pb = mk_proc(502, start_b, &sub, vec!["aider".into()]);
+        let both = s.scan_aider_procs(&[pa.clone(), pb.clone()]);
+        assert_eq!(both[0].session_match, crate::model::SessionMatch::Ambiguous);
+        assert_eq!(both[1].session_match, crate::model::SessionMatch::Ambiguous);
+        let survivor = if exit_a_first { pb } else { pa };
+        let after_exit = s.scan_aider_procs(&[survivor]);
+        assert_eq!(after_exit[0].session_match, crate::model::SessionMatch::Ambiguous, "survivor must stay ambiguous after overlap");
+        assert!(s.history(&after_exit[0]).is_none());
+    }
+
+    // Fresh scanner observing a long-running interactive Aider after a newer one-shot header appended.
+    let mut fresh_scan = scanner::Scanner::new();
+    let old_start = now_secs.saturating_sub(120);
+    let proc_old = mk_proc(601, old_start, &dir, vec!["aider".into()]);
+    let shared_log = format!(
+        "# aider chat started at {old_stamp}\n\n#### old q  \n\nOld a.\n\n# aider chat started at {now_stamp}\n\n#### oneshot  \n\nOne-shot.\n"
+    );
+    fs::write(&root_log, &shared_log).unwrap();
+    let observed = fresh_scan.scan_aider_procs(&[proc_old]);
+    assert_eq!(observed[0].session_match, crate::model::SessionMatch::Ambiguous, "fresh scanner must not lock newer header to older PID");
+    assert!(fresh_scan.history(&observed[0]).is_none());
+
+    // Distinct explicit `--chat-history-file` paths stay completely independent.
+    let mut exp_scan = scanner::Scanner::new();
+    fs::write(&explicit_a, format!("# aider chat started at {now_stamp}\n\n#### task A  \n\nReply A.\n")).unwrap();
+    fs::write(&explicit_b, format!("# aider chat started at {now_stamp}\n\n#### task B  \n\nReply B.\n")).unwrap();
+    let pe_a = mk_proc(701, now_secs, &dir, vec!["aider".into(), "--chat-history-file".into(), explicit_a.to_string_lossy().into_owned()]);
+    let pe_b = mk_proc(702, now_secs, &dir, vec!["aider".into(), "--chat-history-file".into(), explicit_b.to_string_lossy().into_owned()]);
+    let exp_agents = exp_scan.scan_aider_procs(&[pe_a, pe_b]);
+    assert_eq!(exp_agents[0].last_message.as_deref(), Some("Reply A."));
+    assert_eq!(exp_agents[1].last_message.as_deref(), Some("Reply B."));
+    assert_eq!(exp_scan.history(&exp_agents[0]).unwrap().unwrap().messages[1].text, "Reply A.");
+    assert_eq!(exp_scan.history(&exp_agents[1]).unwrap().unwrap().messages[1].text, "Reply B.");
 
     // Stable byte-offset IDs and conversation boundaries across `/clear`, `/reset`, and new headers.
     let conv1 = format!("{header1}\n#### q1  \n\na1\n\n#### q2  \n\na2\n");
     fs::write(&explicit_a, &conv1).unwrap();
-    let (b1, c1) = aider::history_with_boundary(&explicit_a).unwrap();
+    let h1 = aider::history_with_boundary(&explicit_a).unwrap();
+    let (b1, c1) = (h1.boundary_offset, h1.chat);
     assert_eq!(b1, Some(0));
     assert!(c1.whole);
     let ids1: Vec<Option<String>> = c1.messages.iter().map(|m| m.id.clone()).collect();
@@ -2678,15 +2756,18 @@ fn aider_ownership_boundaries_and_stable_ids() {
     // Appending another turn keeps earlier byte-offset IDs identical.
     let conv1_more = format!("{conv1}\n#### q3  \n\na3\n");
     fs::write(&explicit_a, &conv1_more).unwrap();
-    let (b1_more, c1_more) = aider::history_with_boundary(&explicit_a).unwrap();
+    let h1_more = aider::history_with_boundary(&explicit_a).unwrap();
+    let (b1_more, c1_more) = (h1_more.boundary_offset, h1_more.chat);
     assert_eq!(b1_more, b1);
     assert_eq!(c1_more.messages[0].id, ids1[0]);
     assert_eq!(c1_more.messages[1].id, ids1[1]);
 
-    // `/clear` changes boundary offset, starts empty conversation, and resets status to Idle.
+    // `/clear` changes boundary offset (while keeping header_offset unchanged!), starts empty, and resets status to Idle.
     let cleared = format!("{conv1_more}\n#### /clear  \n> All chat history cleared.  \n");
     fs::write(&explicit_a, &cleared).unwrap();
-    let (b_clear, c_clear) = aider::history_with_boundary(&explicit_a).unwrap();
+    let h_clear = aider::history_with_boundary(&explicit_a).unwrap();
+    let (b_clear, c_clear) = (h_clear.boundary_offset, h_clear.chat);
+    assert_eq!(h_clear.header_offset, Some(0), "`/clear` must not change session header_offset");
     assert!(b_clear > b1, "`/clear` must advance conversation boundary");
     assert!(c_clear.whole);
     assert!(c_clear.messages.is_empty());
@@ -2698,7 +2779,8 @@ fn aider_ownership_boundaries_and_stable_ids() {
     // `/reset` after a turn changes boundary offset again and resets status to Idle.
     let reset = format!("{cleared}\n#### q4  \n\na4\n\n#### /reset  \n> All files dropped and chat history cleared.  \n");
     fs::write(&explicit_a, &reset).unwrap();
-    let (b_reset, c_reset) = aider::history_with_boundary(&explicit_a).unwrap();
+    let h_reset = aider::history_with_boundary(&explicit_a).unwrap();
+    let (b_reset, c_reset) = (h_reset.boundary_offset, h_reset.chat);
     assert!(b_reset > b_clear, "`/reset` must advance conversation boundary");
     assert!(c_reset.whole);
     assert!(c_reset.messages.is_empty());
@@ -2711,7 +2793,8 @@ fn aider_ownership_boundaries_and_stable_ids() {
     let new_session =
         format!("{reset}\n# aider chat started at 2026-12-25 02:10:00\n\n> Aider v0.86.1  \n\n#### fresh  \n\nFresh reply.\n");
     fs::write(&explicit_a, &new_session).unwrap();
-    let (b_new, c_new) = aider::history_with_boundary(&explicit_a).unwrap();
+    let h_new = aider::history_with_boundary(&explicit_a).unwrap();
+    let (b_new, c_new) = (h_new.boundary_offset, h_new.chat);
     assert!(b_new > b_reset, "new header must advance conversation boundary");
     assert_eq!(c_new.messages.len(), 2);
     assert_eq!(c_new.messages[1].text, "Fresh reply.");
@@ -2722,25 +2805,175 @@ fn aider_ownership_boundaries_and_stable_ids() {
         medium.push_str(&format!("\n#### q{i}  \n\na{i}\n"));
     }
     fs::write(&explicit_b, &medium).unwrap();
-    let (_, med_chat) = aider::history_with_boundary(&explicit_b).unwrap();
+    let med_chat = aider::history_with_boundary(&explicit_b).unwrap().chat;
     assert_eq!(med_chat.messages.len(), 90);
     assert!(med_chat.whole, "90 messages (< 120 keep_recent cap) with header in view must be complete");
 
-    // Stable byte-offset IDs survive when the 3 MiB read window moves forward past the header.
+    // Stable source and byte-offset IDs survive a moving 3 MiB window AND an engine restart,
+    // `/clear` changes source, and `aider_boundaries` is pruned when the PID exits.
+    let big_header = format!("# aider chat started at {now_stamp}\n\n");
     let big_pad = "x".repeat(crate::history::TAIL_BYTES as usize);
-    let big_before = format!("{header1}\n#### pad  \n\n{big_pad}\n\n#### keep me  \n\nKept reply.\n");
+    let big_before = format!("{big_header}#### pad  \n\n{big_pad}\n\n#### keep me  \n\nKept reply.\n");
     fs::write(&explicit_b, &big_before).unwrap();
-    let (_, big_c1) = aider::history_with_boundary(&explicit_b).unwrap();
-    assert!(!big_c1.whole, "truncated 3 MiB read must report whole = false");
-    let kept_user_id = big_c1.messages.iter().find(|m| m.text == "keep me").and_then(|m| m.id.clone());
-    let kept_agent_id = big_c1.messages.iter().find(|m| m.text == "Kept reply.").and_then(|m| m.id.clone());
+    let proc_big =
+        mk_proc(801, now_secs, &dir, vec!["aider".into(), "--chat-history-file".into(), explicit_b.to_string_lossy().into_owned()]);
+    let mut scan_before_restart = scanner::Scanner::new();
+    let big_agents_1 = scan_before_restart.scan_aider_procs(std::slice::from_ref(&proc_big));
+    let hist_big_1 = scan_before_restart.history(&big_agents_1[0]).unwrap().unwrap();
+    assert!(!hist_big_1.complete, "truncated 3 MiB read must report complete = false");
+    let kept_user_id = hist_big_1.messages.iter().find(|m| m.text == "keep me").and_then(|m| m.id.clone());
+    let kept_agent_id = hist_big_1.messages.iter().find(|m| m.text == "Kept reply.").and_then(|m| m.id.clone());
     assert!(kept_user_id.is_some() && kept_agent_id.is_some());
+    assert_eq!(scan_before_restart.aider_boundaries_len(), 1);
 
+    // Engine restart (fresh Scanner) after more text appends: same source and same surviving IDs!
     let big_after = format!("{big_before}\n#### later  \n\nLater reply.\n");
     fs::write(&explicit_b, &big_after).unwrap();
-    let (_, big_c2) = aider::history_with_boundary(&explicit_b).unwrap();
-    assert_eq!(big_c2.messages.iter().find(|m| m.text == "keep me").and_then(|m| m.id.clone()), kept_user_id);
-    assert_eq!(big_c2.messages.iter().find(|m| m.text == "Kept reply.").and_then(|m| m.id.clone()), kept_agent_id);
+    let mut scan_after_restart = scanner::Scanner::new();
+    let big_agents_2 = scan_after_restart.scan_aider_procs(std::slice::from_ref(&proc_big));
+    let hist_big_2 = scan_after_restart.history(&big_agents_2[0]).unwrap().unwrap();
+    assert_eq!(hist_big_2.source, hist_big_1.source, "source must stay stable across moving window and engine restart");
+    assert_eq!(hist_big_2.messages.iter().find(|m| m.text == "keep me").and_then(|m| m.id.clone()), kept_user_id);
+    assert_eq!(hist_big_2.messages.iter().find(|m| m.text == "Kept reply.").and_then(|m| m.id.clone()), kept_agent_id);
+
+    // `/clear` changes source while keeping session_id (initial header) unchanged, and exit prunes boundaries.
+    let big_cleared = format!("{big_after}\n#### /clear  \n> All chat history cleared.  \n");
+    fs::write(&explicit_b, &big_cleared).unwrap();
+    let big_agents_3 = scan_after_restart.scan_aider_procs(&[proc_big]);
+    let hist_big_3 = scan_after_restart.history(&big_agents_3[0]).unwrap().unwrap();
+    assert_ne!(hist_big_3.source, hist_big_2.source, "`/clear` must produce a new History::source");
+    assert_eq!(big_agents_3[0].session_id, big_agents_2[0].session_id, "`/clear` must keep process session_id on initial header");
+    assert!(hist_big_3.messages.is_empty());
+    scan_after_restart.scan_aider_procs(&[]);
+    assert_eq!(scan_after_restart.aider_boundaries_len(), 0, "aider_boundaries must be pruned when PID exits");
+}
+
+#[test]
+fn aider_interrupted_fence_restart_and_streamed_reasoning() {
+    use crate::readers::aider;
+    let dir = temp_dir("aider-b1-b4");
+    let log = dir.join(".aider.chat.history.md");
+
+    // B1a: Interrupted fenced reply (Ctrl+C + partial code block + Ctrl+D) followed immediately by a new run.
+    let interrupted_then_new = concat!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n",
+        "#### write foo  \n\n",
+        ">  \n",
+        "> ^C again to exit  \n\n",
+        "```python\n",
+        "def foo():\n",
+        "    return 1\n\n",
+        "# aider chat started at 2026-12-25 10:05:00\n\n",
+        "> Aider v0.86.1  \n",
+        "> Main model: sonnet  \n",
+    );
+    fs::write(&log, interrupted_then_new).unwrap();
+    let st = aider::parse(&log, 100);
+    assert_eq!(st.state, Some(State::Idle), "new run after interrupted open fence must start Idle");
+    assert_eq!(st.title, None, "new run must not inherit old title");
+    assert_eq!(st.last_message, None, "new run must not inherit interrupted answer");
+    assert!(aider::history(&log).unwrap().messages.is_empty(), "new run must start with empty history");
+
+    // B1b: Normal fenced header example inside a reply stays part of the current session.
+    let fenced_example = concat!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n",
+        "#### show log format  \n\n",
+        "Here is an example:\n\n",
+        "```markdown\n",
+        "# aider chat started at 2026-12-25 10:05:00\n",
+        "#### hello  \n",
+        "```\n",
+    );
+    fs::write(&log, fenced_example).unwrap();
+    let st = aider::parse(&log, 200);
+    assert_eq!(st.state, Some(State::Waiting));
+    assert_eq!(st.title.as_deref(), Some("show log format"));
+    assert!(st.last_message.as_deref().unwrap().contains("Here is an example:"));
+
+    // B1c: Fenced header example with blank lines around the header stays part of the current session.
+    let fenced_blank_lines = concat!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n",
+        "#### show spaced log  \n\n",
+        "Example with blanks:\n\n",
+        "```markdown\n\n",
+        "# aider chat started at 2026-12-25 10:05:00\n\n",
+        "> Aider v0.86.1  \n\n",
+        "```\n",
+    );
+    fs::write(&log, fenced_blank_lines).unwrap();
+    let st = aider::parse(&log, 300);
+    assert_eq!(st.state, Some(State::Waiting));
+    assert_eq!(st.title.as_deref(), Some("show spaced log"));
+    assert!(st.last_message.as_deref().unwrap().contains("Example with blanks:"));
+
+    // B4a: Streamed reasoning longer than card preview (> 2000 chars) followed by a short final answer.
+    let long_thought = "step ".repeat(600);
+    let streamed_default = format!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n#### summarize  \n\n\
+         <thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n{long_thought}\n\n\
+         </thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\nShort final answer.\n"
+    );
+    fs::write(&log, &streamed_default).unwrap();
+    let st = aider::parse(&log, 400);
+    assert_eq!(st.state, Some(State::Waiting));
+    assert_eq!(st.last_message.as_deref(), Some("Short final answer."));
+    let hist = aider::history(&log).unwrap();
+    assert_eq!(hist.messages.len(), 2);
+    assert_eq!(hist.messages[1].text, "Short final answer.");
+
+    // B4a2: Streamed opener with custom closing tag (`</think>`) also extracts the final answer.
+    let streamed_custom = format!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n#### summarize  \n\n\
+         <thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n{long_thought}\n\n</think>\n\nCustom-tag answer.\n"
+    );
+    fs::write(&log, &streamed_custom).unwrap();
+    assert_eq!(aider::parse(&log, 410).last_message.as_deref(), Some("Custom-tag answer."));
+
+    // B4b: Architect handoff of the cleaned answer after streamed reasoning stays Working without duplicate user bubble.
+    let arch_reasoning = concat!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n",
+        "> Main model: o3 with architect edit format  \n\n",
+        "#### refactor parser  \n\n",
+        "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+        "Considering options...\n\n",
+        "</thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+        "Extract helper parse_row().\n\n",
+        "#### Extract helper parse_row().  \n",
+    );
+    fs::write(&log, arch_reasoning).unwrap();
+    let st = aider::parse(&log, 500);
+    assert_eq!(st.state, Some(State::Working), "architect handoff of cleaned answer must stay Working");
+    let hist = aider::history(&log).unwrap();
+    assert_eq!(hist.messages.len(), 2, "architect handoff must not create a duplicate user bubble");
+    assert_eq!(hist.messages[1].text, "Extract helper parse_row().");
+
+    // B4c: Interruption during thinking before any answer starts must not produce a finished Waiting answer.
+    let interrupted_thinking = concat!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n",
+        "#### explain bug  \n\n",
+        ">  \n",
+        "> ^C again to exit  \n\n",
+        "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+        "Still thinking when cancelled...\n",
+    );
+    fs::write(&log, interrupted_thinking).unwrap();
+    let st = aider::parse(&log, 600);
+    assert_eq!(st.state, Some(State::Idle), "interrupted mid-thinking must not report Waiting");
+    assert_eq!(st.last_message, None);
+    let hist = aider::history(&log).unwrap();
+    assert_eq!(hist.messages.len(), 1, "unclosed thinking must not appear as an agent answer");
+
+    // B4d: Ordinary Markdown mentioning literal reasoning tags is preserved untouched.
+    let literal_tags = concat!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n",
+        "#### how do tags work  \n\n",
+        "Aider wraps reasoning in `<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>` or `<think>` tags.\n",
+    );
+    fs::write(&log, literal_tags).unwrap();
+    let st = aider::parse(&log, 700);
+    assert_eq!(st.state, Some(State::Waiting));
+    assert!(st.last_message.as_deref().unwrap().contains("<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>"));
+    assert!(st.last_message.as_deref().unwrap().contains("<think>"));
 }
 
 #[test]

@@ -392,7 +392,7 @@ final class Assistant: ObservableObject {
     }
 
     /// What Stop would stop: Lantern's own answer while it comes in, else the conversation's agent
-    /// while it works — except Grok and Goose, which Escape doesn't stop.
+    /// while it works — except Grok, Goose and Aider, which Escape doesn't stop.
     var stoppable: Bool {
         if asking { return true }
         guard let agent = activeAgent, agent.state == .working else { return false }
@@ -400,7 +400,8 @@ final class Assistant: ObservableObject {
     }
 
     /// Stop: Lantern's answer ends where it is; a working agent gets Escape and stays open for
-    /// what you say next. Never a Grok or Goose: Escape doesn't stop them, so Lantern won't claim it did.
+    /// what you say next. Never a Grok, Goose or Aider: Escape doesn't stop them, so Lantern won't
+    /// claim it did.
     func stop() {
         if asking {
             task?.cancel()
@@ -431,6 +432,12 @@ final class Assistant: ObservableObject {
             updated.seenAt = Date()
             let after = link.startedAt.map { " after \(Int(Date().timeIntervalSince($0))) s" } ?? ""
             AppLog.write("Ask Lantern: \(link.kind) task is agent \(agent.id)\(after)")
+        }
+        if let agent, updated.sent != true, updated.kind == AgentKind.aider.rawValue,
+           updated.baselineSource == nil, let sessionId = agent.sessionId
+        {
+            updated.baselineSource = sessionId
+            updated.baseline = []
         }
         if let read { updated = Self.keeping(read, in: updated) }
         if updated != link { turns[i].task = updated }
@@ -485,15 +492,15 @@ final class Assistant: ObservableObject {
     /// It must be new: from after the task began (no slack: Lantern notes the time before the
     /// agent can write it), and for a send, not among the entries the session already had when
     /// Lantern read it just before sending (`baseline`). A copy without a time counts for a send
-    /// only by that second rule, and for a started task once the engine reports a session
-    /// (`read.source != nil`): the engine gives a started agent's history only from a session that
-    /// process wrote after it started, so an earlier run's same words aren't in it.
+    /// only by that second rule, and for a started Aider task only when `read.source` matches its
+    /// launch-specific initial session (`baselineSource`, bound from `agent.sessionId` before any
+    /// `/clear`) and the entry is not in `baseline`. Other readers keep the strict timestamp rule.
     static func startIndex(_ link: TaskLink, in read: HistoryRead) -> Int? {
         let known = link.baselineSource == read.source ? link.baseline.map(Set.init) : nil
         let new = { (m: ChatMessage) -> Bool in
             if let known, let id = m.id, known.contains(id) { return false }
             if let fresh = fresh(m, since: link.sentAt ?? link.startedAt, slack: 0) { return fresh }
-            return link.sent != true ? read.source != nil : known != nil
+            return known != nil && (link.sent == true || link.kind == AgentKind.aider.rawValue)
         }
         if link.sent == true {
             return sendIndex(link.prompt, since: nil, in: read.messages, accept: new)
