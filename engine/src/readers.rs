@@ -1454,6 +1454,7 @@ pub mod aider {
         fenced_candidates: Vec<BoundaryCandidate>,
         headers: Vec<(u64, String)>,
         last_clear: Option<u64>,
+        in_architect: bool,
         checkpoints: Vec<Checkpoint>,
     }
 
@@ -1474,6 +1475,7 @@ pub mod aider {
             self.fenced_candidates.clear();
             self.headers.clear();
             self.last_clear = None;
+            self.in_architect = false;
             self.checkpoints.clear();
         }
 
@@ -1547,6 +1549,7 @@ pub mod aider {
                         BoundaryCandidate::Header(off, stamp) => {
                             self.headers.push((off, stamp));
                             self.last_clear = None;
+                            self.in_architect = false;
                         }
                         BoundaryCandidate::Clear(off) => {
                             self.last_clear = Some(off);
@@ -1618,6 +1621,7 @@ pub mod aider {
                                 BoundaryCandidate::Header(off, stamp) => {
                                     self.headers.push((off, stamp));
                                     self.last_clear = None;
+                                    self.in_architect = false;
                                 }
                                 BoundaryCandidate::Clear(off) => self.last_clear = Some(off),
                             }
@@ -1655,9 +1659,30 @@ pub mod aider {
                 if let Some(stamp) = is_header_line(line) {
                     self.headers.push((line_off, stamp.to_string()));
                     self.last_clear = None;
+                    self.in_architect = false;
                     self.prev_blank = false;
-                } else if line.starts_with("> ") && line.ends_with("  ") && is_clear_notice(line.strip_prefix("> ").unwrap_or("").trim()) {
-                    self.last_clear = Some(line_off);
+                } else if line.starts_with("> ") && line.ends_with("  ") {
+                    let body = line.strip_prefix("> ").unwrap_or("").trim();
+                    if body.contains("architect edit format") {
+                        self.in_architect = true;
+                    }
+                    if is_clear_notice(body) {
+                        self.last_clear = Some(line_off);
+                    }
+                    self.prev_blank = false;
+                } else if is_aider_prompt_line(line) {
+                    let body = line.strip_prefix("#### ").unwrap_or("").strip_suffix("  ").unwrap_or("").trim();
+                    if body == "/architect" || body.starts_with("/architect ") || body == "/chat-mode architect" {
+                        self.in_architect = true;
+                    } else if body == "/code"
+                        || body.starts_with("/code ")
+                        || body == "/ask"
+                        || body.starts_with("/ask ")
+                        || body == "/chat-mode code"
+                        || body == "/chat-mode ask"
+                    {
+                        self.in_architect = false;
+                    }
                     self.prev_blank = false;
                 } else if let Some((closer, rest)) = enter_reasoning(line) {
                     if find_reasoning_close(rest, closer).is_none() {
@@ -1884,6 +1909,7 @@ pub mod aider {
         body_offset: u64,
         boundary_offset: Option<u64>,
         whole: bool,
+        initial_architect: bool,
         initial_fence: Option<(char, usize)>,
         initial_reasoning: Option<ReasoningCloser>,
         session_body: &str,
@@ -1891,7 +1917,7 @@ pub mod aider {
         let mut blocks = Vec::new();
         let mut boundary_offset = boundary_offset;
         let mut whole = whole;
-        let mut in_architect = false;
+        let mut in_architect = initial_architect;
         let mut user_lines: Vec<String> = Vec::new();
         let mut user_start: Option<u64> = None;
         let mut agent_lines: Vec<String> = Vec::new();
@@ -2110,12 +2136,12 @@ pub mod aider {
                 Some(nl) => (raw_off + (nl + 1) as u64, &raw_text[nl + 1..]),
                 None => (raw_off + raw_text.len() as u64, ""),
             };
-            return Some(parse_blocks(body_offset, Some(b), true, None, None, body));
+            return Some(parse_blocks(body_offset, Some(b), true, index.in_architect, None, None, body));
         }
         let (actual_off, text) = read_from(path, window_start, window_start > 0)?;
         let whole = boundary.is_none() && actual_off == 0;
         let (initial_fence, initial_reasoning) = if actual_off > 0 { index.state_at(path, actual_off) } else { (None, None) };
-        Some(parse_blocks(actual_off, boundary, whole, initial_fence, initial_reasoning, &text))
+        Some(parse_blocks(actual_off, boundary, whole, index.in_architect, initial_fence, initial_reasoning, &text))
     }
 
     pub fn parse_meta_indexed(index: &mut AiderLogIndex, path: &Path, mtime: u64) -> ParsedStatus {
