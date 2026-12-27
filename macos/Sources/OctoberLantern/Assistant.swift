@@ -484,15 +484,16 @@ final class Assistant: ObservableObject {
     ///
     /// It must be new: from after the task began (no slack: Lantern notes the time before the
     /// agent can write it), and for a send, not among the entries the session already had when
-    /// Lantern read it just before sending (`baseline`). A copy without a time counts only by
-    /// that second rule. The engine gives a started agent's history only from a session that
+    /// Lantern read it just before sending (`baseline`). A copy without a time counts for a send
+    /// only by that second rule, and for a started task once the engine reports a session
+    /// (`read.source != nil`): the engine gives a started agent's history only from a session that
     /// process wrote after it started, so an earlier run's same words aren't in it.
     static func startIndex(_ link: TaskLink, in read: HistoryRead) -> Int? {
         let known = link.baselineSource == read.source ? link.baseline.map(Set.init) : nil
         let new = { (m: ChatMessage) -> Bool in
             if let known, let id = m.id, known.contains(id) { return false }
             if let fresh = fresh(m, since: link.sentAt ?? link.startedAt, slack: 0) { return fresh }
-            return known != nil
+            return link.sent != true ? read.source != nil : known != nil
         }
         if link.sent == true {
             return sendIndex(link.prompt, since: nil, in: read.messages, accept: new)

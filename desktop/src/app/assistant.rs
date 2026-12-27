@@ -702,8 +702,8 @@ impl Lantern {
     }
 
     /// Stop (Swift `Assistant.stop`): Lantern's answer ends where it is; a working agent gets
-    /// Escape, as in its terminal, and stays open for what you say next. Never a Grok or Goose:
-    /// Escape doesn't stop them, so they get no Stop and no "Stopped" claim.
+    /// Escape, as in its terminal, and stays open for what you say next. Never a Grok, Goose or
+    /// Aider: Escape doesn't stop them, so they get no Stop and no "Stopped" claim.
     pub(super) fn stop_assistant(&mut self) {
         if self.model.assistant.asking {
             self.asking.generation.fetch_add(1, Ordering::SeqCst);

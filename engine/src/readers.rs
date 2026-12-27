@@ -1227,9 +1227,18 @@ pub mod muse {
 // (`> ...`); assistant replies are plain markdown blocks written when the LLM finishes.
 
 pub mod aider {
+    use std::io::{Read, Seek, SeekFrom};
+
     use super::*;
 
     const HEADER_PREFIX: &str = "# aider chat started at ";
+
+    #[derive(Clone)]
+    pub struct ParsedStatus {
+        pub status: SessionStatus,
+        pub header_offset: Option<u64>,
+        pub turn_offset: Option<u64>,
+    }
 
     fn explicit_history_file(cwd: &Path, args: &[String]) -> Option<PathBuf> {
         let mut iter = args.iter();
@@ -1244,29 +1253,26 @@ pub mod aider {
         None
     }
 
+    /// Resolves Aider's default `.aider.chat.history.md`: inside a Git repository, Aider always
+    /// writes to the repository root (so a stale subfolder copy never shadows it); outside Git, it
+    /// writes to `cwd`.
     fn default_history_file(cwd: &Path) -> Option<PathBuf> {
         let resolved = resolved(cwd);
-        let direct = resolved.join(".aider.chat.history.md");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        for dir in resolved.ancestors().skip(1) {
+        for dir in resolved.ancestors() {
             if dir.join(".git").exists() {
                 let candidate = dir.join(".aider.chat.history.md");
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-                break;
+                return candidate.is_file().then_some(candidate);
             }
         }
-        None
+        let direct = resolved.join(".aider.chat.history.md");
+        direct.is_file().then_some(direct)
     }
 
-    /// Returns `(path, exact)` when a history file exists and has been modified since the process
-    /// started (with a 60s clock-skew grace window, or any file when `started_secs == 0`).
+    /// Returns `(canonical_path, exact)` when a history file exists and has been modified since
+    /// the process started (with a 60s clock-skew grace window, or any file when `started_secs == 0`).
     pub fn session_file(cwd: &Path, started_secs: u64, args: &[String]) -> Option<(PathBuf, bool)> {
         let (path, exact) = match explicit_history_file(cwd, args) {
-            Some(p) if p.is_file() => (p, true),
+            Some(p) if p.is_file() => (resolved(&p), true),
             Some(_) => return None,
             None => (default_history_file(cwd)?, false),
         };
@@ -1274,33 +1280,95 @@ pub mod aider {
         if started_secs == 0 || mtime_ms(&path).is_some_and(|m| m >= min_ms) { Some((path, exact)) } else { None }
     }
 
-    fn current_session(text: &str) -> (Option<String>, &str) {
-        let needle = format!("\n{HEADER_PREFIX}");
-        let start = text.rfind(&needle).map(|i| i + 1).or_else(|| text.starts_with(HEADER_PREFIX).then_some(0));
-        let Some(pos) = start else { return (None, text) };
+    /// Reads up to `max_bytes` from the end of `path`, returning `(base_offset, text)` where
+    /// `base_offset` is the exact byte offset in `path` of `text.as_bytes()[0]`.
+    fn read_window(path: &Path, max_bytes: u64) -> Option<(u64, String)> {
+        let mut f = fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        let mut base = len.saturating_sub(max_bytes);
+        f.seek(SeekFrom::Start(base)).ok()?;
+        let mut buf = Vec::with_capacity((len - base) as usize);
+        f.read_to_end(&mut buf).ok()?;
+        let mut text = String::from_utf8_lossy(&buf).into_owned();
+        if base > 0 {
+            if let Some(nl) = text.find('\n') {
+                base += (nl + 1) as u64;
+                text.drain(..=nl);
+            } else {
+                base += text.len() as u64;
+                text.clear();
+            }
+        }
+        Some((base, text))
+    }
+
+    fn is_header_line(line: &str) -> Option<&str> {
+        let rest = line.strip_prefix(HEADER_PREFIX)?.trim();
+        let b = rest.as_bytes();
+        if b.len() >= 19
+            && b[0..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[7] == b'-'
+            && b[8..10].iter().all(u8::is_ascii_digit)
+            && b[10] == b' '
+            && b[11..13].iter().all(u8::is_ascii_digit)
+            && b[13] == b':'
+            && b[14..16].iter().all(u8::is_ascii_digit)
+            && b[16] == b':'
+            && b[17..19].iter().all(u8::is_ascii_digit)
+        {
+            Some(rest)
+        } else {
+            None
+        }
+    }
+
+    fn current_session(base: u64, text: &str) -> (Option<(u64, String)>, u64, &str) {
+        let mut last: Option<(usize, String)> = None;
+        let mut cursor = 0usize;
+        for segment in text.split('\n') {
+            let line = segment.strip_suffix('\r').unwrap_or(segment);
+            if let Some(stamp) = is_header_line(line) {
+                last = Some((cursor, stamp.to_string()));
+            }
+            cursor += segment.len() + 1;
+        }
+        let Some((pos, stamp)) = last else { return (None, base, text) };
+        let header_offset = base + pos as u64;
         let slice = &text[pos..];
-        let first_line = slice.lines().next().unwrap_or("");
-        let stamp = first_line.strip_prefix(HEADER_PREFIX).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let body = slice.split_once('\n').map_or("", |(_, rest)| rest);
-        (stamp, body)
+        let (body_offset, body) = match slice.find('\n') {
+            Some(nl) => (header_offset + (nl + 1) as u64, &slice[nl + 1..]),
+            None => (header_offset + slice.len() as u64, ""),
+        };
+        (Some((header_offset, stamp)), body_offset, body)
     }
 
     /// Returns true for `#### ` lines Aider writes that are not real user prompts:
     /// empty Enter (`#### <blank>`) and `confirm_ask`'s group-preference echo.
     fn is_non_prompt_user_line(text: &str) -> bool {
-        text == "<blank>" || text.contains(" (Y)es/(N)o")
+        text == "<blank>" || (text.contains(" (Y)es/(N)o") && text.contains("]: "))
     }
 
-    /// Slash commands (`/add`, `/git`, `/ask`, …) are local commands; chat commands like `/ask q`
-    /// echo `q` as a separate `#### q  ` prompt when Aider invokes the model.
+    /// Slash commands (`/add`, `/git`, `/ask`, …) and bang commands (`!pwd`, …) are local commands;
+    /// chat commands like `/ask q` echo `q` as a separate `#### q  ` prompt when Aider invokes the
+    /// model.
     fn starts_llm_turn(user_text: &str) -> bool {
         let trimmed = user_text.trim();
-        !trimmed.is_empty() && !trimmed.starts_with('/') && !is_non_prompt_user_line(trimmed)
+        !trimmed.is_empty() && !trimmed.starts_with('/') && !trimmed.starts_with('!') && !is_non_prompt_user_line(trimmed)
     }
 
     enum Block {
-        User(String),
-        Agent(String),
+        User(u64, String),
+        Agent(u64, String),
+        Cancel(u64),
+        ArchitectHandoff(u64),
+    }
+
+    struct ParsedBlocks {
+        boundary_offset: Option<u64>,
+        whole: bool,
+        blocks: Vec<Block>,
     }
 
     /// Parses a CommonMark fence opener (3+ backticks with no backticks in the info string, or 3+ tildes).
@@ -1327,7 +1395,7 @@ pub mod aider {
 
     /// Aider's `user_input` writes `#### <line>  ` (every prompt line ends with two spaces).
     fn is_aider_prompt_line(line: &str) -> bool {
-        (line.starts_with("#### ") || line == "####") && line.ends_with("  ")
+        (line.starts_with("#### ") || line == "####  ") && line.ends_with("  ")
     }
 
     /// Aider's `tool_output` writes `> <first line>` and terminates the record with two trailing spaces.
@@ -1335,12 +1403,31 @@ pub mod aider {
         is_aider_prompt_line(line) || (line.starts_with("> ") && line.ends_with("  "))
     }
 
+    /// Ctrl+C warnings written directly after an interrupted partial fence without a blank line.
+    fn is_cancel_record_line(line: &str) -> bool {
+        line == ">  " || line.strip_prefix("> ").is_some_and(|rest| rest.ends_with("  ") && matches!(rest.trim(), "" | "^C again to exit"))
+    }
+
+    /// True when a `> ` notice line ending in `"  "` actually terminates the notice rather than
+    /// being a `ljust`-padded line inside a multi-line confirmation subject (like padded shell
+    /// commands `> pwd     \nnpm test  `).
+    fn notice_ends_here(raw_lines: &[(u64, &str)], idx: usize) -> bool {
+        let line = raw_lines[idx].1;
+        if !line.ends_with("  ") {
+            return false;
+        }
+        match raw_lines.get(idx + 1).map(|&(_, next)| next) {
+            None => true,
+            Some(next) => next.is_empty() || is_aider_prompt_line(next) || next.starts_with("> "),
+        }
+    }
+
     /// True when a `> ` line without trailing two spaces is closed by a line ending in two spaces
     /// before the next Aider record (`#### …  ` or a blank-line-preceded `> …`) or EOF.
     /// Distinguishes multi-line `tool_output` notices from Markdown blockquotes inside AI replies.
-    fn notice_has_terminator(lines: &[&str], start: usize) -> bool {
+    fn notice_has_terminator(raw_lines: &[(u64, &str)], start: usize) -> bool {
         let mut prev_blank = false;
-        for &line in &lines[start + 1..] {
+        for &(_, line) in &raw_lines[start + 1..] {
             if prev_blank && (is_aider_prompt_line(line) || line.starts_with("> ")) {
                 return false;
             }
@@ -1352,10 +1439,32 @@ pub mod aider {
         false
     }
 
-    fn parse_blocks(session_body: &str) -> Vec<Block> {
+    fn is_clear_notice(body: &str) -> bool {
+        body == "All messages dropped." || body == "All files dropped and chat history cleared."
+    }
+
+    fn is_cancel_notice(body: &str) -> bool {
+        if body == "^C again to exit" {
+            return true;
+        }
+        if body.starts_with("Try to proceed anyway?")
+            && let Some((_, ans)) = body.rsplit_once(": ")
+        {
+            let ans = ans.trim();
+            return ans.eq_ignore_ascii_case("n") || ans.eq_ignore_ascii_case("no");
+        }
+        false
+    }
+
+    fn parse_blocks(body_offset: u64, header_offset: Option<u64>, session_body: &str) -> ParsedBlocks {
         let mut blocks = Vec::new();
+        let mut boundary_offset = header_offset;
+        let mut whole = header_offset.is_some();
+        let mut in_architect = false;
         let mut user_lines: Vec<String> = Vec::new();
+        let mut user_start: Option<u64> = None;
         let mut agent_lines: Vec<String> = Vec::new();
+        let mut agent_start: Option<u64> = None;
         // True while skipping a multi-line `> ...` Aider notice (from `tool_output`) until its
         // terminating line ending in two spaces.
         let mut in_notice = false;
@@ -1365,27 +1474,51 @@ pub mod aider {
         let mut code_fence: Option<(char, usize)> = None;
         let mut prev_blank = true;
 
-        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>| {
+        let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>, start: &mut Option<u64>, in_architect: &mut bool| {
             if !lines.is_empty() {
                 let text = lines.join("\n").trim().to_string();
+                let off = start.take().unwrap_or(0);
                 lines.clear();
+                if text == "/architect" || text.starts_with("/architect ") || text == "/chat-mode architect" {
+                    *in_architect = true;
+                } else if text == "/code"
+                    || text.starts_with("/code ")
+                    || text == "/ask"
+                    || text.starts_with("/ask ")
+                    || text == "/chat-mode code"
+                    || text == "/chat-mode ask"
+                {
+                    *in_architect = false;
+                }
                 if !text.is_empty() && !is_non_prompt_user_line(&text) {
-                    blocks.push(Block::User(text));
+                    if *in_architect && matches!(blocks.last(), Some(Block::Agent(_, prev)) if prev == &text) {
+                        blocks.push(Block::ArchitectHandoff(off));
+                    } else {
+                        blocks.push(Block::User(off, text));
+                    }
                 }
             }
         };
-        let flush_agent = |blocks: &mut Vec<Block>, lines: &mut Vec<String>| {
+        let flush_agent = |blocks: &mut Vec<Block>, lines: &mut Vec<String>, start: &mut Option<u64>| {
             if !lines.is_empty() {
                 let text = lines.join("\n").trim().to_string();
+                let off = start.take().unwrap_or(0);
                 lines.clear();
                 if !text.is_empty() {
-                    blocks.push(Block::Agent(text));
+                    blocks.push(Block::Agent(off, text));
                 }
             }
         };
 
-        let raw_lines: Vec<&str> = session_body.lines().map(|l| l.trim_end_matches('\r')).collect();
-        for (idx, &line) in raw_lines.iter().enumerate() {
+        let mut raw_lines: Vec<(u64, &str)> = Vec::new();
+        let mut cursor = 0usize;
+        for segment in session_body.split('\n') {
+            let line = segment.strip_suffix('\r').unwrap_or(segment);
+            raw_lines.push((body_offset + cursor as u64, line));
+            cursor += segment.len() + 1;
+        }
+
+        for (idx, &(offset, line)) in raw_lines.iter().enumerate() {
             let trimmed = line.trim_start();
 
             if let Some((ch, len)) = code_fence {
@@ -1395,11 +1528,11 @@ pub mod aider {
                     prev_blank = false;
                     continue;
                 }
-                if prev_blank && is_aider_record_in_fence(line) {
+                if (prev_blank && is_aider_record_in_fence(line)) || is_cancel_record_line(line) {
                     // Interrupted reply (Ctrl+C inside a fenced block): end the open fence at the
                     // next Aider record so parsing stays append-stable and never swallows prompts.
                     code_fence = None;
-                    flush_agent(&mut blocks, &mut agent_lines);
+                    flush_agent(&mut blocks, &mut agent_lines, &mut agent_start);
                 } else {
                     agent_lines.push(line.to_string());
                     prev_blank = line.trim().is_empty();
@@ -1412,44 +1545,58 @@ pub mod aider {
                     in_notice = false;
                     after_notice = false;
                 } else {
-                    if line.ends_with("  ") {
+                    if notice_ends_here(&raw_lines, idx) {
                         in_notice = false;
                         after_notice = true;
                     }
-                    prev_blank = line.trim().is_empty();
+                    prev_blank = line.is_empty();
                     continue;
                 }
             }
 
-            if let Some(rest) = line.strip_prefix("#### ") {
-                flush_agent(&mut blocks, &mut agent_lines);
+            if is_aider_prompt_line(line) {
+                flush_agent(&mut blocks, &mut agent_lines, &mut agent_start);
+                if user_start.is_none() {
+                    user_start = Some(offset);
+                }
+                let rest = line.strip_prefix("#### ").unwrap_or("");
                 let cleaned = rest.strip_suffix("  ").unwrap_or(rest);
                 user_lines.push(cleaned.to_string());
                 prev_blank = false;
                 after_notice = false;
-            } else if line == "####" {
-                flush_agent(&mut blocks, &mut agent_lines);
-                user_lines.push(String::new());
-                prev_blank = false;
-                after_notice = false;
             } else if line.starts_with("> ")
-                && (prev_blank || after_notice || !user_lines.is_empty())
+                && (prev_blank || after_notice || !user_lines.is_empty() || is_cancel_record_line(line))
                 && (line.ends_with("  ") || notice_has_terminator(&raw_lines, idx))
             {
-                flush_user(&mut blocks, &mut user_lines);
-                flush_agent(&mut blocks, &mut agent_lines);
-                in_notice = !line.ends_with("  ");
-                after_notice = line.ends_with("  ");
+                flush_user(&mut blocks, &mut user_lines, &mut user_start, &mut in_architect);
+                flush_agent(&mut blocks, &mut agent_lines, &mut agent_start);
+                let body = line.strip_prefix("> ").unwrap_or("").trim();
+                if body.contains("architect edit format") {
+                    in_architect = true;
+                }
+                if is_clear_notice(body) {
+                    blocks.clear();
+                    boundary_offset = Some(offset);
+                    whole = true;
+                } else if is_cancel_notice(body) {
+                    blocks.push(Block::Cancel(offset));
+                }
+                let ended = notice_ends_here(&raw_lines, idx);
+                in_notice = !ended;
+                after_notice = ended;
                 prev_blank = false;
             } else if line.trim().is_empty() {
-                flush_user(&mut blocks, &mut user_lines);
+                flush_user(&mut blocks, &mut user_lines, &mut user_start, &mut in_architect);
                 if !agent_lines.is_empty() {
                     agent_lines.push(String::new());
                 }
                 prev_blank = true;
                 after_notice = false;
             } else {
-                flush_user(&mut blocks, &mut user_lines);
+                flush_user(&mut blocks, &mut user_lines, &mut user_start, &mut in_architect);
+                if agent_start.is_none() {
+                    agent_start = Some(offset);
+                }
                 if let Some((ch, len)) = fence_open(trimmed) {
                     code_fence = Some((ch, len));
                 }
@@ -1458,23 +1605,28 @@ pub mod aider {
                 after_notice = false;
             }
         }
-        flush_user(&mut blocks, &mut user_lines);
-        flush_agent(&mut blocks, &mut agent_lines);
-        blocks
+        flush_user(&mut blocks, &mut user_lines, &mut user_start, &mut in_architect);
+        flush_agent(&mut blocks, &mut agent_lines, &mut agent_start);
+        ParsedBlocks { boundary_offset, whole, blocks }
     }
 
-    pub fn parse(path: &Path, mtime: u64) -> SessionStatus {
+    pub fn parse_meta(path: &Path, mtime: u64) -> ParsedStatus {
         let mut status = SessionStatus { since: Some(mtime), ..Default::default() };
-        let Some(tail) = read_range(path, true, TAIL_BYTES) else { return status };
-        let (stamp, body) = current_session(&tail);
-        if let Some(s) = stamp {
-            status.session_id = Some(format!("aider-{}", s.replace([' ', ':'], "-")));
+        let Some((base, tail)) = read_window(path, TAIL_BYTES) else {
+            return ParsedStatus { status, header_offset: None, turn_offset: None };
+        };
+        let (header, body_offset, body) = current_session(base, &tail);
+        let header_offset = header.as_ref().map(|(off, _)| *off);
+        if let Some((_, stamp)) = header {
+            status.session_id = Some(format!("aider-{}", stamp.replace([' ', ':'], "-")));
         }
+        let parsed = parse_blocks(body_offset, header_offset, body);
         let mut state = State::Idle;
         let mut last_message: Option<String> = None;
-        for block in parse_blocks(body) {
+        let mut turn_offset = parsed.boundary_offset;
+        for block in parsed.blocks {
             match block {
-                Block::User(text) => {
+                Block::User(off, text) => {
                     if starts_llm_turn(&text) {
                         if status.title.is_none() {
                             let first = text.lines().next().unwrap_or(&text);
@@ -1482,11 +1634,25 @@ pub mod aider {
                         }
                         state = State::Working;
                         last_message = None;
+                        turn_offset = Some(off);
                     }
                 }
-                Block::Agent(text) => {
+                Block::ArchitectHandoff(off) => {
+                    state = State::Working;
+                    last_message = None;
+                    turn_offset = Some(off);
+                }
+                Block::Agent(off, text) => {
                     state = State::Waiting;
                     last_message = Some(truncate(&text, MESSAGE_CHARS));
+                    turn_offset = Some(off);
+                }
+                Block::Cancel(off) => {
+                    if state == State::Working {
+                        state = State::Idle;
+                        last_message = None;
+                        turn_offset = Some(off);
+                    }
                 }
             }
         }
@@ -1494,20 +1660,33 @@ pub mod aider {
         if state == State::Waiting {
             status.last_message = last_message;
         }
-        status
+        ParsedStatus { status, header_offset, turn_offset }
     }
 
-    pub fn history(path: &Path) -> Option<Chat> {
-        let tail = read_range(path, true, crate::history::TAIL_BYTES)?;
-        let (stamp, body) = current_session(&tail);
-        let whole = stamp.is_some();
+    #[cfg(test)]
+    pub fn parse(path: &Path, mtime: u64) -> SessionStatus {
+        parse_meta(path, mtime).status
+    }
+
+    pub fn history_with_boundary(path: &Path) -> Option<(Option<u64>, Chat)> {
+        let (base, tail) = read_window(path, crate::history::TAIL_BYTES)?;
+        let (header, body_offset, body) = current_session(base, &tail);
+        let header_offset = header.map(|(off, _)| off);
+        let parsed = parse_blocks(body_offset, header_offset, body);
         let mut out = Vec::new();
-        for (i, block) in parse_blocks(body).into_iter().enumerate() {
+        for block in parsed.blocks {
             match block {
-                Block::User(text) => push(&mut out, Role::User, &text, None, Some(format!("aider-{i}"))),
-                Block::Agent(text) => push(&mut out, Role::Agent, &text, None, Some(format!("aider-{i}"))),
+                Block::User(off, text) => push(&mut out, Role::User, &text, None, Some(format!("aider-{off}"))),
+                Block::Agent(off, text) => push(&mut out, Role::Agent, &text, None, Some(format!("aider-{off}"))),
+                Block::Cancel(_) | Block::ArchitectHandoff(_) => {}
             }
         }
-        Some(Chat { messages: keep_recent(out), whole })
+        let whole = parsed.whole && out.len() <= LAST_MESSAGES;
+        Some((parsed.boundary_offset, Chat { messages: keep_recent(out), whole }))
+    }
+
+    #[cfg(test)]
+    pub fn history(path: &Path) -> Option<Chat> {
+        history_with_boundary(path).map(|(_, chat)| chat)
     }
 }

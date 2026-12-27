@@ -346,6 +346,43 @@ final class QuestionAndSendTests: XCTestCase {
                      "no earlier read: Lantern can't tell which copy is this one")
     }
 
+    /// A reader without per-message timestamps (Aider): an Ask-launched task attaches once the
+    /// engine reports its new session, survives close/reopen, stays intact across `/clear` (new
+    /// source), and a routed follow-up with an earlier identical prompt still requires its baseline.
+    func testUntimedStartedTaskAndClear() {
+        let prompt = msg("aider-120", .user, "Make a poster", nil)
+        let answer = msg("aider-160", .agent, "Poster ready.", nil)
+        let unattached = HistoryRead(source: nil, complete: true, messages: [prompt, answer])
+        XCTAssertNil(Assistant.keeping(unattached, in: started()).start, "without a session source, untimed messages don't attach")
+
+        let sessionA = read([prompt, answer], "A")
+        let placed = Assistant.keeping(sessionA, in: started())
+        XCTAssertEqual(placed.start?.id, "aider-120")
+        XCTAssertEqual(placed.source, "A")
+        XCTAssertEqual(placed.transcript, [answer])
+        XCTAssertEqual(Assistant.taskMessages(reopened(placed), live: nil), [answer], "survives close and reopen")
+
+        // `/clear` starts a new conversation source: original task keeps its answer untouched.
+        let cleared = read([], "B", complete: true)
+        XCTAssertTrue(Assistant.movedOn(placed, source: cleared.source))
+        XCTAssertEqual(Assistant.keeping(cleared, in: placed), placed)
+
+        // Routed send to the running agent after `/clear` with an earlier identical prompt.
+        let oldCopy = msg("aider-300", .user, "Also add tests", nil)
+        let oldReply = msg("aider-340", .agent, "Old tests.", nil)
+        var followUp = routed("Also add tests", at: 30)
+        followUp.baseline = ["aider-300", "aider-340"]
+        followUp.baselineSource = "B"
+        XCTAssertNil(Assistant.keeping(read([oldCopy, oldReply], "B"), in: followUp).start)
+        let newCopy = msg("aider-410", .user, "Also add tests", nil)
+        let newReply = msg("aider-450", .agent, "New tests.", nil)
+        let sessionB = read([oldCopy, oldReply, newCopy, newReply], "B")
+        followUp = Assistant.keeping(sessionB, in: followUp)
+        XCTAssertEqual(followUp.start?.id, "aider-410")
+        XCTAssertEqual(followUp.transcript, [newReply])
+        XCTAssertEqual(Assistant.taskMessages(reopened(followUp), live: nil), [newReply])
+    }
+
     /// Ask first reads a task after its prompt left the window, in its own session or a newer
     /// one: it shows nothing as the answer and, a while after, says it can't place it.
     func testAFirstReadWithoutTheStartIsShownAsUnplaced() {

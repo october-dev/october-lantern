@@ -25,9 +25,19 @@ pub struct Scanner {
     codex_paths: HashMap<u32, (PathBuf, bool)>,
     /// Aider `.aider.chat.history.md` path per live process, so history matches `--chat-history-file`.
     aider_paths: HashMap<u32, PathBuf>,
-    /// Last `(state, last_message, since)` seen for each Aider process so non-turn writes
-    /// (`> Commit …`, `/add`, …) don't bump `state_since` and trigger repeat notifications.
+    /// Last `(state, turn_offset, since)` seen for each Aider process so non-turn writes
+    /// (`> Commit …`, `/add`, `!pwd`, …) don't bump `state_since`, while a new turn with an
+    /// identical reply still gets a fresh timestamp.
     aider_since: HashMap<u32, AiderSince>,
+    /// Header offset first observed per live Aider process; if another process appends a new
+    /// session header to the same file, this process is marked contested/ambiguous so it never
+    /// inherits the newer conversation.
+    aider_owners: HashMap<u32, AiderOwner>,
+    /// Cached Aider parse results keyed by path and `(len, mtime)`.
+    aider_cache: HashMap<PathBuf, (u64, std::time::SystemTime, crate::readers::aider::ParsedStatus)>,
+    /// Last seen conversation boundary offset per `(agent_id, path)` so `History::source` stays
+    /// stable even if a >3 MiB conversation scrolls its header/clear out of the read window.
+    aider_boundaries: HashMap<(String, PathBuf), u64>,
     /// Handle numbers stay with an agent for its whole life; a new agent takes the lowest free one.
     handles: HashMap<u32, (Kind, usize)>,
     opencode_cache: HashMap<u32, ((u64, u64), SessionStatus)>,
@@ -48,8 +58,14 @@ pub struct Scanner {
 
 struct AiderSince {
     state: Option<State>,
-    last_message: Option<String>,
+    turn_offset: Option<u64>,
     since: Option<u64>,
+}
+
+pub(crate) struct AiderOwner {
+    pub(crate) path: PathBuf,
+    pub(crate) header_offset: Option<u64>,
+    pub(crate) contested: bool,
 }
 
 #[derive(PartialEq)]
@@ -65,7 +81,23 @@ fn is_helper(kind: Kind, args: &[String]) -> bool {
         Kind::Claude => (&["daemon", "mcp"], &["--bg-pty-host", "--bg-spare", "--chrome-native-host", "-p", "--print"]),
         Kind::Codex => (&["exec", "e", "mcp", "mcp-server", "app-server", "login", "logout", "proto"], &[]),
         Kind::Opencode => (&["serve", "run", "mcp"], &[]),
-        Kind::Aider => (&[], &["-m", "--msg", "--message", "-f", "--message-file"]),
+        Kind::Aider => (
+            &[],
+            &[
+                "-m",
+                "--msg",
+                "--message",
+                "-f",
+                "--message-file",
+                "--commit",
+                "--lint",
+                "--test",
+                "--apply",
+                "--show-repo-map",
+                "--show-prompts",
+                "--exit",
+            ],
+        ),
         _ => (&["mcp", "serve", "exec", "run", "login"], &["-p", "--print", "--prompt"]),
     };
     args.first().is_some_and(|a| subcommands.contains(&a.as_str()))
@@ -75,6 +107,7 @@ fn is_helper(kind: Kind, args: &[String]) -> bool {
                     && (a.starts_with("--message=")
                         || a.starts_with("--msg=")
                         || a.starts_with("--message-file=")
+                        || a.starts_with("--apply=")
                         || ((a.starts_with("-m") || a.starts_with("-f")) && a.len() > 2 && !a.starts_with("--"))))
         })
 }
@@ -212,6 +245,9 @@ impl Scanner {
             codex_paths: HashMap::new(),
             aider_paths: HashMap::new(),
             aider_since: HashMap::new(),
+            aider_owners: HashMap::new(),
+            aider_cache: HashMap::new(),
+            aider_boundaries: HashMap::new(),
             handles: HashMap::new(),
             opencode_cache: HashMap::new(),
             goose_cache: HashMap::new(),
@@ -262,6 +298,8 @@ impl Scanner {
         self.codex_paths.retain(|pid, _| live.contains(pid));
         self.aider_paths.retain(|pid, _| live.contains(pid));
         self.aider_since.retain(|pid, _| live.contains(pid));
+        self.aider_owners.retain(|pid, _| live.contains(pid));
+        self.aider_cache.retain(|path, _| self.aider_paths.values().any(|p| p == path));
         self.handles.retain(|pid, (kind, _)| agents.iter().any(|(p, k)| p.pid == *pid && k == kind));
         self.opencode_cache.retain(|pid, _| live.contains(pid));
         self.goose_cache.retain(|pid, _| live.contains(pid));
@@ -382,7 +420,7 @@ impl Scanner {
         self.app_handles.retain(|id, _| ids.contains(id));
         self.transcripts.prune_stale();
         hide_ambiguous(&mut out);
-        hide_ambiguous_aider(&mut out, &self.aider_paths);
+        hide_ambiguous_aider(&mut out, &self.aider_paths, &mut self.aider_owners);
         out
     }
 
@@ -581,12 +619,28 @@ impl Scanner {
         {
             return Some(Ok(messages.clone()));
         }
+        if kind == Kind::Aider {
+            let Some((boundary, chat)) = crate::readers::aider::history_with_boundary(&path) else {
+                return Some(Err(crate::history::ReadFailed));
+            };
+            let key = (agent.id.clone(), path.clone());
+            let boundary = match boundary {
+                Some(off) => {
+                    self.aider_boundaries.insert(key, off);
+                    off
+                }
+                None => self.aider_boundaries.get(&key).copied().unwrap_or(0),
+            };
+            let source_key = format!("{}@{boundary}", path.to_string_lossy());
+            let history = crate::history::History::of(&source_key, chat);
+            self.remember_history(&agent.id, stamp, &history);
+            return Some(Ok(history));
+        }
         let chat = match kind {
             Kind::Codex => crate::history::codex(&path),
             Kind::Pi | Kind::October => crate::readers::pi::history(&path),
             Kind::Gemini => crate::readers::gemini::history(&path),
             Kind::Grok => crate::readers::grok::history(&path),
-            Kind::Aider => crate::readers::aider::history(&path),
             Kind::Muse => crate::readers::muse::history(&path),
             _ => crate::history::claude(&path),
         };
@@ -733,16 +787,20 @@ impl Scanner {
                 match crate::readers::aider::session_file(cwd, p.start_time, args) {
                     Some((path, exact)) => {
                         self.aider_paths.insert(p.pid, path.clone());
+                        let Some(mut parsed) = self.parse_aider(&path) else {
+                            return (None, SessionMatch::None);
+                        };
+                        if !self.check_aider_owner(p.pid, &path, parsed.header_offset) {
+                            return (None, SessionMatch::Ambiguous);
+                        }
+                        self.stabilize_aider_since(p.pid, parsed.turn_offset, &mut parsed.status);
                         let m = if exact { SessionMatch::Exact } else { SessionMatch::Guessed };
-                        let status = self.transcripts.cached(&path, crate::readers::aider::parse).map(|mut s| {
-                            self.stabilize_aider_since(p.pid, &mut s);
-                            s
-                        });
-                        found(status, m)
+                        found(Some(parsed.status), m)
                     }
                     None => {
                         self.aider_paths.remove(&p.pid);
                         self.aider_since.remove(&p.pid);
+                        self.aider_owners.remove(&p.pid);
                         (Some(idle()), SessionMatch::None)
                     }
                 }
@@ -787,35 +845,86 @@ impl Scanner {
         }
     }
 
-    /// Keeps `status.since` unchanged when Aider appends non-turn lines (`> Commit …`, `/add`, …)
-    /// that leave the parsed state and last message identical.
-    pub(crate) fn stabilize_aider_since(&mut self, pid: u32, status: &mut SessionStatus) {
+    fn parse_aider(&mut self, path: &std::path::Path) -> Option<crate::readers::aider::ParsedStatus> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        let len = meta.len();
+        if let Some((cached_len, cached_mod, parsed)) = self.aider_cache.get(path)
+            && *cached_len == len
+            && *cached_mod == modified
+        {
+            return Some(parsed.clone());
+        }
+        let mtime = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let parsed = crate::readers::aider::parse_meta(path, mtime);
+        self.aider_cache.insert(path.to_path_buf(), (len, modified, parsed.clone()));
+        Some(parsed)
+    }
+
+    /// Tracks the first session header offset observed for a live Aider PID. If another process
+    /// (a second interactive Aider or a one-shot run) appends a newer `# aider chat started at …`
+    /// header to the same file, this PID is marked contested so it never inherits that session.
+    pub(crate) fn check_aider_owner(&mut self, pid: u32, path: &std::path::Path, header_offset: Option<u64>) -> bool {
+        let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(entry) = self.aider_owners.get_mut(&pid)
+            && entry.path == norm
+        {
+            if let (Some(prev), Some(curr)) = (entry.header_offset, header_offset)
+                && prev != curr
+            {
+                entry.contested = true;
+            } else if entry.header_offset.is_none() && header_offset.is_some() {
+                entry.header_offset = header_offset;
+            }
+            return !entry.contested;
+        }
+        self.aider_owners.insert(pid, AiderOwner { path: norm, header_offset, contested: false });
+        true
+    }
+
+    /// Keeps `status.since` unchanged when Aider appends non-turn lines (`> Commit …`, `/add`,
+    /// `!pwd`, …) that leave the state and last state-changing record offset identical, while
+    /// updating `since` on any new turn even if the reply text repeats.
+    pub(crate) fn stabilize_aider_since(&mut self, pid: u32, turn_offset: Option<u64>, status: &mut SessionStatus) {
         if let Some(prev) = self.aider_since.get(&pid)
             && prev.state == status.state
-            && prev.last_message == status.last_message
+            && prev.turn_offset == turn_offset
         {
             status.since = prev.since;
         } else {
-            self.aider_since
-                .insert(pid, AiderSince { state: status.state, last_message: status.last_message.clone(), since: status.since });
+            self.aider_since.insert(pid, AiderSince { state: status.state, turn_offset, since: status.since });
         }
     }
 }
 
-/// Two non-exact Aider processes in different subdirectories of the same repository share one root
-/// `.aider.chat.history.md`, so mark them ambiguous just like same-folder guesses.
-pub(crate) fn hide_ambiguous_aider(agents: &mut [Agent], paths: &HashMap<u32, PathBuf>) {
-    let mut shared: HashMap<&PathBuf, usize> = HashMap::new();
-    for a in agents.iter().filter(|a| a.kind == Kind::Aider && a.session_match != SessionMatch::Exact) {
+/// Any two live Aider processes resolving to the same history file — whether guessed/guessed,
+/// explicit/guessed, or explicit/explicit — cannot claim exclusive ownership of it, so mark all
+/// of them ambiguous and withhold status and history. Older processes on a shared file are also
+/// marked contested so they never inherit a newer process's conversation after it exits.
+pub(crate) fn hide_ambiguous_aider(agents: &mut [Agent], paths: &HashMap<u32, PathBuf>, owners: &mut HashMap<u32, AiderOwner>) {
+    let mut norm_paths: HashMap<u32, PathBuf> = HashMap::new();
+    let mut shared: HashMap<PathBuf, (usize, u64)> = HashMap::new();
+    for a in agents.iter().filter(|a| a.kind == Kind::Aider) {
         if let Some(path) = paths.get(&a.pid) {
-            *shared.entry(path).or_default() += 1;
+            let norm = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let entry = shared.entry(norm.clone()).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.max(a.start_time);
+            norm_paths.insert(a.pid, norm);
         }
     }
     for a in agents.iter_mut() {
-        let crowded = a.kind == Kind::Aider
-            && a.session_match == SessionMatch::Guessed
-            && paths.get(&a.pid).is_some_and(|p| shared.get(p).copied().unwrap_or(0) > 1);
-        if crowded {
+        if a.kind != Kind::Aider {
+            continue;
+        }
+        let Some(norm) = norm_paths.get(&a.pid) else { continue };
+        let Some(&(count, newest_start)) = shared.get(norm) else { continue };
+        if count > 1 {
+            if a.start_time < newest_start
+                && let Some(owner) = owners.get_mut(&a.pid)
+            {
+                owner.contested = true;
+            }
             a.session_match = SessionMatch::Ambiguous;
             a.state = State::Unknown;
             a.state_since = None;
