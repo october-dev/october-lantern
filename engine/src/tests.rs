@@ -2716,6 +2716,16 @@ fn aider_ownership_boundaries_and_stable_ids() {
     assert_eq!(c_new.messages.len(), 2);
     assert_eq!(c_new.messages[1].text, "Fresh reply.");
 
+    // 81..=120 messages with the header in view is still a complete read (`whole == true`).
+    let mut medium = String::from(header1);
+    for i in 0..45 {
+        medium.push_str(&format!("\n#### q{i}  \n\na{i}\n"));
+    }
+    fs::write(&explicit_b, &medium).unwrap();
+    let (_, med_chat) = aider::history_with_boundary(&explicit_b).unwrap();
+    assert_eq!(med_chat.messages.len(), 90);
+    assert!(med_chat.whole, "90 messages (< 120 keep_recent cap) with header in view must be complete");
+
     // Stable byte-offset IDs survive when the 3 MiB read window moves forward past the header.
     let big_pad = "x".repeat(crate::history::TAIL_BYTES as usize);
     let big_before = format!("{header1}\n#### pad  \n\n{big_pad}\n\n#### keep me  \n\nKept reply.\n");

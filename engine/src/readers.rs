@@ -1702,8 +1702,10 @@ pub mod aider {
                 Block::Cancel(_) | Block::ArchitectHandoff(_) => {}
             }
         }
-        let whole = parsed.whole && out.len() <= LAST_MESSAGES;
-        Some((parsed.boundary_offset, Chat { messages: keep_recent(out), whole }))
+        let total = out.len();
+        let messages = keep_recent(out);
+        let whole = parsed.whole && messages.len() == total;
+        Some((parsed.boundary_offset, Chat { messages, whole }))
     }
 
     #[cfg(test)]
