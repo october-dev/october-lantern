@@ -2580,6 +2580,13 @@ fn aider_turn_state_edge_cases() {
     assert_eq!(rchat.messages.len(), 3, "non-architect repeated prompt must stay visible");
     assert!(matches!(rchat.messages[2].role, crate::history::Role::User));
     assert_eq!(rchat.messages[2].text, "ok");
+
+    // Quoted `# aider chat started at ...` inside a fenced reply must not shift header_offset.
+    let quoted_header = format!("{header}\n#### show format  \n\nExample:\n```md\n# aider chat started at 2026-12-25 09:99:00\n```\n");
+    fs::write(&path, &quoted_header).unwrap();
+    let qm = aider::parse_meta(&path, 850);
+    assert_eq!(qm.header_offset, Some(0), "fenced log example must not look like a new session header");
+    assert_eq!(qm.status.state, Some(State::Waiting));
 }
 
 #[test]

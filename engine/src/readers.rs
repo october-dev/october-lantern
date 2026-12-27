@@ -1328,11 +1328,30 @@ pub mod aider {
 
     fn current_session(base: u64, text: &str) -> (Option<(u64, String)>, u64, &str) {
         let mut last: Option<(usize, String)> = None;
+        let mut code_fence: Option<(char, usize)> = None;
+        let mut prev_blank = true;
         let mut cursor = 0usize;
         for segment in text.split('\n') {
             let line = segment.strip_suffix('\r').unwrap_or(segment);
-            if let Some(stamp) = is_header_line(line) {
+            let trimmed = line.trim_start();
+            if let Some((ch, len)) = code_fence {
+                if fence_close(trimmed, ch, len) {
+                    code_fence = None;
+                    prev_blank = false;
+                } else if (prev_blank && is_aider_record_in_fence(line)) || is_cancel_record_line(line) {
+                    code_fence = None;
+                    prev_blank = false;
+                } else {
+                    prev_blank = line.trim().is_empty();
+                }
+            } else if let Some(stamp) = is_header_line(line) {
                 last = Some((cursor, stamp.to_string()));
+                prev_blank = false;
+            } else {
+                if let Some(fence) = fence_open(trimmed) {
+                    code_fence = Some(fence);
+                }
+                prev_blank = line.trim().is_empty();
             }
             cursor += segment.len() + 1;
         }
