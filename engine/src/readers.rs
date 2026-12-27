@@ -1238,12 +1238,18 @@ pub mod aider {
     #[derive(Clone)]
     pub struct ParsedStatus {
         pub status: SessionStatus,
+        pub file_id: u64,
+        pub generation: u64,
         pub header_offset: Option<u64>,
+        pub header_stamp: Option<String>,
         pub turn_offset: Option<u64>,
     }
 
     pub struct AiderHistory {
+        pub file_id: u64,
+        pub generation: u64,
         pub header_offset: Option<u64>,
+        pub header_stamp: Option<String>,
         pub boundary_offset: Option<u64>,
         pub chat: Chat,
     }
@@ -1274,7 +1280,7 @@ pub mod aider {
             None => resolve(Local.from_local_datetime(&ndt).map(|dt| dt.timestamp())),
             Some(raw) => {
                 let name = raw.strip_prefix(':').unwrap_or(raw);
-                if name.eq_ignore_ascii_case("Z") {
+                if name.eq_ignore_ascii_case("Z") || name.eq_ignore_ascii_case("UTC0") || name.eq_ignore_ascii_case("GMT0") {
                     return HeaderTime::Instants(vec![ndt.and_utc().timestamp()]);
                 }
                 match name.parse::<chrono_tz::Tz>() {
@@ -1286,12 +1292,12 @@ pub mod aider {
     }
 
     /// Whether a resolved header time could have been written at or after `start_time` and not in
-    /// the future (`<= now_secs + 1`), ruling out both the future alternative during a DST
-    /// fall-back and older headers written in a different timezone that appear in the future.
+    /// the future (`<= now_secs`), ruling out both the future alternative during a DST fall-back
+    /// and older headers written in a different timezone that appear in the future.
     /// Returns `None` when the timezone/stamp is `HeaderTime::Unknown`.
     pub fn instant_at_or_after(ht: &HeaderTime, start_time: u64, now_secs: i64) -> Option<bool> {
         let HeaderTime::Instants(ts) = ht else { return None };
-        Some(ts.iter().any(|&t| t >= start_time as i64 && t <= now_secs + 1))
+        Some(ts.iter().any(|&t| t >= start_time as i64 && t <= now_secs))
     }
 
     fn explicit_history_file(cwd: &Path, args: &[String]) -> Option<PathBuf> {
@@ -1391,67 +1397,54 @@ pub mod aider {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct FileId {
-        #[cfg(unix)]
-        dev: u64,
-        #[cfg(unix)]
-        ino: u64,
-        #[cfg(not(unix))]
-        _dummy: (),
-    }
-
-    fn file_id_from_meta(meta: &fs::Metadata) -> FileId {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            FileId { dev: meta.dev(), ino: meta.ino() }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = meta;
-            FileId { _dummy: () }
-        }
-    }
-
     #[derive(Clone)]
     enum BoundaryCandidate {
         Header(u64, String),
         Clear(u64),
     }
 
-    /// Incremental boundary and parsing-state index for one `.aider.chat.history.md` file.
-    ///
-    /// **Cost:**
-    /// - Cold read (first time a path is seen, or after file replacement / truncation): streams
-    ///   `0..len` once (`O(file_len)` bytes read).
-    /// - Subsequent scans with unchanged `(file_id, len, mtime)`: `0` bytes read (`O(1)` stat).
-    /// - Subsequent appends (`new_len > cursor`, same `file_id`): seeks to `cursor` and reads only
-    ///   `cursor..new_len` (`O(appended_bytes)`), never rereading the earlier prefix.
-    ///
-    /// Both status and history consult this single index so session headers, `/clear` boundaries,
-    /// interrupted-fence recovery, and window-start fence/reasoning states stay identical as the
-    /// log grows past the 512 KiB / 3 MiB read windows.
     #[derive(Clone, Copy)]
     struct Checkpoint {
         offset: u64,
         fence: Option<(char, usize)>,
-        reasoning: Option<ReasoningCloser>,
+        reasoning: Option<(ReasoningCloser, bool)>,
         architect: bool,
+        at_reply_start: bool,
+        after_cancel: bool,
     }
 
+    /// Incremental boundary and parsing-state index for one `.aider.chat.history.md` file.
+    ///
+    /// **Cost:**
+    /// - Cold read (first sight, file replacement, or truncation): streams `0..len` in 256 KiB
+    ///   chunks once (`O(file_len)` bytes read, `O(1)` working buffer), emitting a checkpoint every
+    ///   256 KiB.
+    /// - Subsequent unchanged scan (`file_id`, `len`, `mtime` match): `0` bytes read (`O(1)` stat).
+    /// - Subsequent append (`new_len > cursor`, same `file_id`): seeks to `cursor` and streams only
+    ///   `cursor..new_len` (`O(appended_bytes)`), carrying any incomplete trailing line without a
+    ///   terminating `\n` into the next sync.
+    /// - State recovery (`state_at`) when a read window starts after the last boundary: reads at
+    ///   most 256 KiB from the nearest checkpoint `<= window_start`, bounded to `cursor`.
+    /// - Visible message window (`read_window_for_index`): reads at most 512 KiB (status) or 3 MiB
+    ///   (history), bounded strictly to the verified `(file_id, cursor)` snapshot from `sync`.
     #[derive(Default)]
     pub struct AiderLogIndex {
-        file_id: Option<FileId>,
+        file_id: Option<u64>,
+        generation: u64,
         len: u64,
         mtime: Option<std::time::SystemTime>,
         cursor: u64,
-        total_bytes_read: u64,
+        index_bytes_read: u64,
+        state_bytes_read: u64,
+        window_bytes_read: u64,
         code_fence: Option<(char, usize)>,
         inner_fence: Option<(char, usize)>,
-        in_reasoning: Option<ReasoningCloser>,
+        in_reasoning: Option<(ReasoningCloser, bool)>,
         prev_blank: bool,
+        at_reply_start: bool,
+        after_cancel: bool,
         fenced_candidates: Vec<BoundaryCandidate>,
+        pending_checkpoints: Vec<Checkpoint>,
         headers: Vec<(u64, String)>,
         last_clear: Option<u64>,
         in_architect: bool,
@@ -1461,24 +1454,37 @@ pub mod aider {
 
     impl AiderLogIndex {
         const CHECKPOINT_STEP: u64 = 256 * 1024;
+        const CHUNK_BYTES: usize = 256 * 1024;
 
         #[cfg(test)]
         pub fn new() -> Self {
-            Self { prev_blank: true, ..Default::default() }
+            Self { prev_blank: true, at_reply_start: true, ..Default::default() }
         }
 
         fn reset(&mut self) {
+            self.generation += 1;
             self.cursor = 0;
             self.code_fence = None;
             self.inner_fence = None;
             self.in_reasoning = None;
             self.prev_blank = true;
+            self.at_reply_start = true;
+            self.after_cancel = false;
             self.fenced_candidates.clear();
+            self.pending_checkpoints.clear();
             self.headers.clear();
             self.last_clear = None;
             self.in_architect = false;
             self.architect_at_boundary = false;
             self.checkpoints.clear();
+        }
+
+        pub fn file_id(&self) -> Option<u64> {
+            self.file_id
+        }
+
+        pub fn generation(&self) -> u64 {
+            self.generation
         }
 
         pub fn headers(&self) -> &[(u64, String)] {
@@ -1493,102 +1499,155 @@ pub mod aider {
             self.last_clear.or_else(|| self.headers.last().map(|(off, _)| *off))
         }
 
-        pub fn len(&self) -> u64 {
-            self.len
+        pub fn verified_len(&self) -> u64 {
+            self.cursor
         }
 
         #[cfg(test)]
-        pub fn bytes_read(&self) -> u64 {
-            self.total_bytes_read
+        pub fn read_stats(&self) -> (u64, u64, u64) {
+            (self.index_bytes_read, self.state_bytes_read, self.window_bytes_read)
         }
 
-        /// Synchronizes the index with `path`. Returns `false` if the file cannot be opened.
+        fn commit_fenced_candidates(&mut self) {
+            if self.fenced_candidates.is_empty() {
+                return;
+            }
+            let candidates = std::mem::take(&mut self.fenced_candidates);
+            for cand in candidates {
+                match cand {
+                    BoundaryCandidate::Header(off, stamp) => {
+                        self.headers.push((off, stamp));
+                        self.last_clear = None;
+                        self.in_architect = false;
+                        self.architect_at_boundary = false;
+                    }
+                    BoundaryCandidate::Clear(off) => {
+                        self.last_clear = Some(off);
+                        self.architect_at_boundary = self.in_architect;
+                    }
+                }
+            }
+            self.checkpoints.append(&mut self.pending_checkpoints);
+            self.code_fence = None;
+            self.inner_fence = None;
+        }
+
+        /// Synchronizes the index with `path` in 256 KiB chunks, carrying any incomplete final line
+        /// (without a terminating `\n`) into the next update. Returns `false` on open/read failure.
         pub fn sync(&mut self, path: &Path) -> bool {
-            let Ok(meta) = fs::metadata(path) else { return false };
-            let fid = file_id_from_meta(&meta);
+            let Ok(mut f) = fs::File::open(path) else { return false };
+            let Ok(meta) = f.metadata() else { return false };
+            let fid = crate::platform::file_id(&meta);
             let new_len = meta.len();
             let new_mtime = meta.modified().ok();
-            if self.file_id == Some(fid) && self.len == new_len && self.mtime == new_mtime && self.cursor == new_len {
+            if self.file_id == Some(fid) && self.len == new_len && self.mtime == new_mtime {
                 return true;
             }
             if self.file_id != Some(fid) || new_len < self.cursor {
                 self.reset();
                 self.file_id = Some(fid);
             }
-            let Ok(mut f) = fs::File::open(path) else { return false };
             if self.cursor > 0 && f.seek(SeekFrom::Start(self.cursor)).is_err() {
                 self.reset();
                 if f.seek(SeekFrom::Start(0)).is_err() {
                     return false;
                 }
             }
-            let mut raw = Vec::with_capacity(new_len.saturating_sub(self.cursor) as usize);
-            if f.read_to_end(&mut raw).is_err() {
-                return false;
-            }
-            self.total_bytes_read += raw.len() as u64;
-            let start_off = self.cursor;
-            let text = String::from_utf8_lossy(&raw);
-            let mut lines: Vec<(u64, &str)> = Vec::new();
-            let mut pos = 0usize;
-            for segment in text.split('\n') {
-                // Skip trailing empty segment after a final `\n`.
-                if pos == text.len() && segment.is_empty() {
+            let mut remaining = new_len.saturating_sub(self.cursor);
+            let mut carry: Vec<u8> = Vec::new();
+            let mut line_start_off = self.cursor;
+            let mut chunk = vec![0u8; Self::CHUNK_BYTES];
+            while remaining > 0 {
+                let want = (remaining as usize).min(Self::CHUNK_BYTES);
+                let Ok(n) = f.read(&mut chunk[..want]) else { return false };
+                if n == 0 {
                     break;
                 }
-                let line = segment.strip_suffix('\r').unwrap_or(segment);
-                lines.push((start_off + pos as u64, line));
-                pos += segment.len() + 1;
-            }
-            self.process_lines(&lines);
-            // Commit any unclosed post-interrupt boundary candidates at EOF so a subsequent append
-            // (e.g. a later interrupted reply opening with a bare ` ``` `) can never retroactively
-            // undo an already-accepted session header or `/clear`.
-            if !self.fenced_candidates.is_empty() {
-                let candidates = std::mem::take(&mut self.fenced_candidates);
-                for cand in candidates {
-                    match cand {
-                        BoundaryCandidate::Header(off, stamp) => {
-                            self.headers.push((off, stamp));
-                            self.last_clear = None;
-                            self.in_architect = false;
-                            self.architect_at_boundary = false;
+                self.index_bytes_read += n as u64;
+                remaining -= n as u64;
+                let data = if carry.is_empty() {
+                    &chunk[..n]
+                } else {
+                    carry.extend_from_slice(&chunk[..n]);
+                    carry.as_slice()
+                };
+                if let Some(last_nl) = data.iter().rposition(|&b| b == b'\n') {
+                    let complete = &data[..=last_nl];
+                    let text = String::from_utf8_lossy(complete);
+                    let mut lines: Vec<(u64, &str)> = Vec::new();
+                    let mut pos = 0usize;
+                    for segment in text.split('\n') {
+                        if pos == text.len() && segment.is_empty() {
+                            break;
                         }
-                        BoundaryCandidate::Clear(off) => {
-                            self.last_clear = Some(off);
-                            self.architect_at_boundary = self.in_architect;
-                        }
+                        let line = segment.strip_suffix('\r').unwrap_or(segment);
+                        lines.push((line_start_off + pos as u64, line));
+                        pos += segment.len() + 1;
                     }
+                    self.process_lines(&lines);
+                    line_start_off += complete.len() as u64;
+                    carry = data[last_nl + 1..].to_vec();
+                } else if carry.is_empty() {
+                    carry = chunk[..n].to_vec();
                 }
-                self.code_fence = None;
-                self.inner_fence = None;
             }
-            // Advance cursor through complete `\n`-terminated lines; if the file ends mid-line
-            // without `\n`, rewind cursor to the last `\n` (or start_off) only on future appends.
-            self.cursor = start_off + raw.len() as u64;
+            // Only advance `cursor` through complete `\n`-terminated lines; any incomplete trailing
+            // fragment without `\n` is re-read on the next append so split headers are never missed.
+            self.cursor = line_start_off;
+            self.commit_fenced_candidates();
             self.len = new_len;
             self.mtime = new_mtime;
             true
         }
 
-        fn process_lines(&mut self, lines: &[(u64, &str)]) {
-            for (idx, &(line_off, line)) in lines.iter().enumerate() {
-                let next_checkpoint = self.checkpoints.last().map(|c| c.offset + Self::CHECKPOINT_STEP).unwrap_or(0);
-                if line_off >= next_checkpoint && self.fenced_candidates.is_empty() {
+        fn maybe_checkpoint(&mut self, line_off: u64) {
+            if self.fenced_candidates.is_empty() {
+                let next = self.checkpoints.last().map(|c| c.offset + Self::CHECKPOINT_STEP).unwrap_or(0);
+                if line_off >= next {
                     self.checkpoints.push(Checkpoint {
                         offset: line_off,
                         fence: self.code_fence,
                         reasoning: self.in_reasoning,
                         architect: self.in_architect,
+                        at_reply_start: self.at_reply_start,
+                        after_cancel: self.after_cancel,
                     });
                 }
+            } else {
+                let next = self
+                    .pending_checkpoints
+                    .last()
+                    .or_else(|| self.checkpoints.last())
+                    .map(|c| c.offset + Self::CHECKPOINT_STEP)
+                    .unwrap_or(0);
+                if line_off >= next {
+                    self.pending_checkpoints.push(Checkpoint {
+                        offset: line_off,
+                        fence: self.inner_fence,
+                        reasoning: self.in_reasoning,
+                        architect: self.in_architect,
+                        at_reply_start: self.at_reply_start,
+                        after_cancel: self.after_cancel,
+                    });
+                }
+            }
+        }
+
+        fn process_lines(&mut self, lines: &[(u64, &str)]) {
+            for (idx, &(line_off, line)) in lines.iter().enumerate() {
+                self.maybe_checkpoint(line_off);
                 let trimmed = line.trim_start();
 
-                if let Some(closer) = self.in_reasoning {
-                    if is_header_line(line).is_some() || is_cancel_record_line(line) {
+                if let Some((closer, interrupted)) = self.in_reasoning {
+                    if is_header_line(line).is_some()
+                        || is_explicit_ctrl_c_line(line)
+                        || (interrupted && self.prev_blank && is_aider_prompt_line(line))
+                    {
                         self.in_reasoning = None;
                     } else if find_reasoning_close(line, closer).is_some() {
                         self.in_reasoning = None;
+                        self.at_reply_start = false;
+                        self.after_cancel = false;
                         self.prev_blank = false;
                         continue;
                     } else {
@@ -1606,10 +1665,6 @@ pub mod aider {
                         continue;
                     }
                     if fence_close(trimmed, ch, len) {
-                        // A bare closing fence closes the outer fence when it ends a fenced block
-                        // (followed by blank/EOF, or no pending post-interrupt candidates). A bare
-                        // ` ``` ` followed immediately by non-blank code after a post-interrupt
-                        // header/clear is opening a new bare code block, not closing the old one.
                         let next_is_code =
                             !self.fenced_candidates.is_empty() && lines.get(idx + 1).is_some_and(|&(_, next)| !next.trim().is_empty());
                         if next_is_code {
@@ -1617,28 +1672,17 @@ pub mod aider {
                         } else {
                             self.code_fence = None;
                             self.fenced_candidates.clear();
+                            self.pending_checkpoints.clear();
                         }
                         self.prev_blank = false;
                         continue;
                     }
-                    if is_cancel_record_line(line) {
+                    if is_explicit_ctrl_c_line(line) {
+                        self.commit_fenced_candidates();
                         self.code_fence = None;
                         self.inner_fence = None;
-                        let candidates = std::mem::take(&mut self.fenced_candidates);
-                        for cand in candidates {
-                            match cand {
-                                BoundaryCandidate::Header(off, stamp) => {
-                                    self.headers.push((off, stamp));
-                                    self.last_clear = None;
-                                    self.in_architect = false;
-                                    self.architect_at_boundary = false;
-                                }
-                                BoundaryCandidate::Clear(off) => {
-                                    self.last_clear = Some(off);
-                                    self.architect_at_boundary = self.in_architect;
-                                }
-                            }
-                        }
+                        self.after_cancel = true;
+                        self.at_reply_start = true;
                         self.prev_blank = false;
                         continue;
                     }
@@ -1674,6 +1718,8 @@ pub mod aider {
                     self.last_clear = None;
                     self.in_architect = false;
                     self.architect_at_boundary = false;
+                    self.at_reply_start = true;
+                    self.after_cancel = false;
                     self.prev_blank = false;
                 } else if line.starts_with("> ") && line.ends_with("  ") {
                     let body = line.strip_prefix("> ").unwrap_or("").trim();
@@ -1683,7 +1729,11 @@ pub mod aider {
                     if is_clear_notice(body) {
                         self.last_clear = Some(line_off);
                         self.architect_at_boundary = self.in_architect;
+                        self.after_cancel = false;
+                    } else if is_cancel_notice(body) {
+                        self.after_cancel = true;
                     }
+                    self.at_reply_start = true;
                     self.prev_blank = false;
                 } else if is_aider_prompt_line(line) {
                     let body = line.strip_prefix("#### ").unwrap_or("").strip_suffix("  ").unwrap_or("").trim();
@@ -1698,72 +1748,106 @@ pub mod aider {
                     {
                         self.in_architect = false;
                     }
+                    self.at_reply_start = true;
+                    self.after_cancel = false;
                     self.prev_blank = false;
-                } else if let Some((closer, rest)) = enter_reasoning(line) {
+                } else if self.at_reply_start
+                    && let Some((closer, rest)) = enter_reasoning(line)
+                {
+                    let interrupted = self.after_cancel;
+                    self.after_cancel = false;
                     if find_reasoning_close(rest, closer).is_none() {
-                        self.in_reasoning = Some(closer);
+                        self.in_reasoning = Some((closer, interrupted));
+                    } else {
+                        self.at_reply_start = false;
                     }
                     self.prev_blank = false;
+                } else if line.trim().is_empty() {
+                    self.prev_blank = true;
                 } else {
                     if let Some(fence) = fence_open(trimmed) {
                         self.code_fence = Some(fence);
                     }
-                    self.prev_blank = line.trim().is_empty();
+                    self.at_reply_start = false;
+                    self.after_cancel = false;
+                    self.prev_blank = false;
                 }
             }
         }
 
-        /// Recovers the exact `(code_fence, in_reasoning, in_architect)` state at `target_offset`
-        /// by stepping forward from the nearest 256 KiB checkpoint `<= target_offset`.
-        fn state_at(&self, path: &Path, target_offset: u64) -> (Option<(char, usize)>, Option<ReasoningCloser>, bool) {
-            let (start_off, mut fence, mut reasoning, mut architect) = match self.checkpoints.partition_point(|c| c.offset <= target_offset)
-            {
-                0 => (0, None, None, false),
-                i => {
-                    let c = self.checkpoints[i - 1];
-                    (c.offset, c.fence, c.reasoning, c.architect)
-                }
+        /// Recovers the exact parsing state at `target_offset` by stepping forward from the
+        /// nearest 256 KiB checkpoint `<= target_offset`, verifying `file_id` and bounding the read
+        /// strictly to `target_offset <= self.cursor`.
+        fn state_at(&mut self, path: &Path, expected_fid: u64, target_offset: u64) -> Option<Checkpoint> {
+            let mut cp = match self.checkpoints.partition_point(|c| c.offset <= target_offset) {
+                0 => Checkpoint { offset: 0, fence: None, reasoning: None, architect: false, at_reply_start: true, after_cancel: false },
+                i => self.checkpoints[i - 1],
             };
-            if start_off >= target_offset {
-                return (fence, reasoning, architect);
+            if cp.offset >= target_offset {
+                return Some(cp);
             }
-            let Ok(mut f) = fs::File::open(path) else { return (fence, reasoning, architect) };
-            if f.seek(SeekFrom::Start(start_off)).is_err() {
-                return (fence, reasoning, architect);
+            let mut f = fs::File::open(path).ok()?;
+            let meta = f.metadata().ok()?;
+            if crate::platform::file_id(&meta) != expected_fid || meta.len() < target_offset {
+                return None;
             }
-            let to_read = (target_offset - start_off) as usize;
+            f.seek(SeekFrom::Start(cp.offset)).ok()?;
+            let to_read = (target_offset - cp.offset) as usize;
             let mut buf = vec![0u8; to_read];
-            if f.read_exact(&mut buf).is_err() {
-                return (fence, reasoning, architect);
-            }
+            f.read_exact(&mut buf).ok()?;
+            self.state_bytes_read += to_read as u64;
             let text = String::from_utf8_lossy(&buf);
+            let mut prev_blank = true;
             for segment in text.split('\n') {
                 let line = segment.strip_suffix('\r').unwrap_or(segment);
                 let trimmed = line.trim_start();
-                if let Some(closer) = reasoning {
-                    if is_header_line(line).is_some() || is_cancel_record_line(line) {
-                        reasoning = None;
+                if let Some((closer, interrupted)) = cp.reasoning {
+                    if is_header_line(line).is_some()
+                        || is_explicit_ctrl_c_line(line)
+                        || (interrupted && prev_blank && is_aider_prompt_line(line))
+                    {
+                        cp.reasoning = None;
                     } else if find_reasoning_close(line, closer).is_some() {
-                        reasoning = None;
+                        cp.reasoning = None;
+                        cp.at_reply_start = false;
+                        cp.after_cancel = false;
+                        prev_blank = false;
                         continue;
                     } else {
+                        prev_blank = line.trim().is_empty();
                         continue;
                     }
                 }
-                if let Some((ch, len)) = fence {
-                    if fence_close(trimmed, ch, len) || is_cancel_record_line(line) {
-                        fence = None;
+                if let Some((ch, len)) = cp.fence {
+                    if fence_close(trimmed, ch, len) || is_explicit_ctrl_c_line(line) {
+                        cp.fence = None;
+                        if is_explicit_ctrl_c_line(line) {
+                            cp.after_cancel = true;
+                            cp.at_reply_start = true;
+                        }
                     }
+                    prev_blank = line.trim().is_empty();
                 } else if is_header_line(line).is_some() {
-                    architect = false;
+                    cp.architect = false;
+                    cp.at_reply_start = true;
+                    cp.after_cancel = false;
+                    prev_blank = false;
                 } else if line.starts_with("> ") && line.ends_with("  ") {
-                    if line.contains("architect edit format") {
-                        architect = true;
+                    let body = line.strip_prefix("> ").unwrap_or("").trim();
+                    if body.contains("architect edit format") {
+                        cp.architect = true;
                     }
+                    if is_clear_notice(body) {
+                        cp.after_cancel = false;
+                    } else if is_cancel_notice(body) {
+                        cp.after_cancel = true;
+                    }
+                    cp.at_reply_start = true;
+                    prev_blank = false;
                 } else if is_aider_prompt_line(line) {
                     let body = line.strip_prefix("#### ").unwrap_or("").strip_suffix("  ").unwrap_or("").trim();
                     if body == "/architect" || body.starts_with("/architect ") || body == "/chat-mode architect" {
-                        architect = true;
+                        cp.architect = true;
                     } else if body == "/code"
                         || body.starts_with("/code ")
                         || body == "/ask"
@@ -1771,29 +1855,59 @@ pub mod aider {
                         || body == "/chat-mode code"
                         || body == "/chat-mode ask"
                     {
-                        architect = false;
+                        cp.architect = false;
                     }
-                } else if let Some((closer, rest)) = enter_reasoning(line) {
+                    cp.at_reply_start = true;
+                    cp.after_cancel = false;
+                    prev_blank = false;
+                } else if cp.at_reply_start
+                    && let Some((closer, rest)) = enter_reasoning(line)
+                {
+                    let interrupted = cp.after_cancel;
+                    cp.after_cancel = false;
                     if find_reasoning_close(rest, closer).is_none() {
-                        reasoning = Some(closer);
+                        cp.reasoning = Some((closer, interrupted));
+                    } else {
+                        cp.at_reply_start = false;
                     }
-                } else if let Some(f) = fence_open(trimmed) {
-                    fence = Some(f);
+                    prev_blank = false;
+                } else if line.trim().is_empty() {
+                    prev_blank = true;
+                } else {
+                    if let Some(f) = fence_open(trimmed) {
+                        cp.fence = Some(f);
+                    }
+                    cp.at_reply_start = false;
+                    cp.after_cancel = false;
+                    prev_blank = false;
                 }
             }
-            (fence, reasoning, architect)
+            cp.offset = target_offset;
+            Some(cp)
         }
     }
 
-    /// Reads `path` starting at `start_offset` up to EOF (skipping any partial first line when
-    /// `align_line` is true), returning `(actual_offset, text)`.
-    fn read_from(path: &Path, start_offset: u64, align_line: bool) -> Option<(u64, String)> {
+    /// Reads `path` starting at `start_offset` up to strictly `end_offset` (verified `index.cursor`),
+    /// confirming `file_id` matches `expected_fid` so an append or replacement between `sync` and
+    /// window reading can never leak unverified bytes. Returns `(actual_offset, text, bytes_read)`.
+    fn read_from_bounded(
+        path: &Path,
+        expected_fid: u64,
+        start_offset: u64,
+        end_offset: u64,
+        align_line: bool,
+    ) -> Option<(u64, String, u64)> {
         let mut f = fs::File::open(path).ok()?;
-        let len = f.metadata().ok()?.len();
-        let mut base = start_offset.min(len);
+        let meta = f.metadata().ok()?;
+        if crate::platform::file_id(&meta) != expected_fid || meta.len() < end_offset {
+            return None;
+        }
+        let mut base = start_offset.min(end_offset);
         f.seek(SeekFrom::Start(base)).ok()?;
-        let mut buf = Vec::with_capacity((len - base) as usize);
-        f.read_to_end(&mut buf).ok()?;
+        let want = (end_offset - base) as usize;
+        let mut buf = vec![0u8; want];
+        f.read_exact(&mut buf).ok()?;
+        let bytes_read = buf.len() as u64;
         let slice = if align_line && base > 0 {
             if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
                 base += (nl + 1) as u64;
@@ -1805,7 +1919,7 @@ pub mod aider {
         } else {
             &buf[..]
         };
-        Some((base, String::from_utf8_lossy(slice).into_owned()))
+        Some((base, String::from_utf8_lossy(slice).into_owned(), bytes_read))
     }
 
     /// Returns true for `#### ` lines Aider writes that are not real user prompts:
@@ -1869,7 +1983,13 @@ pub mod aider {
 
     /// Ctrl+C warnings written directly after an interrupted partial fence without a blank line.
     fn is_cancel_record_line(line: &str) -> bool {
-        line == ">  " || line.strip_prefix("> ").is_some_and(|rest| rest.ends_with("  ") && matches!(rest.trim(), "" | "^C again to exit"))
+        line == ">  " || is_explicit_ctrl_c_line(line)
+    }
+
+    /// Explicit Ctrl+C interrupt notice (`> ^C again to exit  `); excludes blank blockquotes (`>  `)
+    /// so a blank blockquote inside a reasoning block never ends the reasoning section early.
+    fn is_explicit_ctrl_c_line(line: &str) -> bool {
+        line.strip_prefix("> ").is_some_and(|rest| rest.ends_with("  ") && rest.trim() == "^C again to exit")
     }
 
     /// True when a `> ` notice line ending in `"  "` actually terminates the notice rather than
@@ -1940,19 +2060,11 @@ pub mod aider {
         bare_outer_closes % 2 == 1
     }
 
-    fn parse_blocks(
-        body_offset: u64,
-        boundary_offset: Option<u64>,
-        whole: bool,
-        initial_architect: bool,
-        initial_fence: Option<(char, usize)>,
-        initial_reasoning: Option<ReasoningCloser>,
-        session_body: &str,
-    ) -> ParsedBlocks {
+    fn parse_blocks(body_offset: u64, boundary_offset: Option<u64>, whole: bool, initial: Checkpoint, session_body: &str) -> ParsedBlocks {
         let mut blocks = Vec::new();
         let mut boundary_offset = boundary_offset;
         let mut whole = whole;
-        let mut in_architect = initial_architect;
+        let mut in_architect = initial.architect;
         let mut user_lines: Vec<String> = Vec::new();
         let mut user_start: Option<u64> = None;
         let mut agent_lines: Vec<String> = Vec::new();
@@ -1963,8 +2075,11 @@ pub mod aider {
         // True immediately after a finished notice so consecutive startup banners (`> Aider …  \n> Main model …  `)
         // with no blank line between them are all recognized as notices.
         let mut after_notice = false;
-        let mut code_fence: Option<(char, usize)> = initial_fence;
-        let mut in_reasoning: Option<ReasoningCloser> = initial_reasoning;
+        let mut code_fence: Option<(char, usize)> = initial.fence;
+        let mut in_reasoning: Option<(ReasoningCloser, bool)> = initial.reasoning;
+        // True right after a Ctrl+C cancellation notice and before the next prompt or reply text, so
+        // a reasoning section starting there is known to be interrupted (Aider wrote no closer).
+        let mut after_cancel = initial.after_cancel;
         let mut prev_blank = true;
 
         let flush_user = |blocks: &mut Vec<Block>, lines: &mut Vec<String>, start: &mut Option<u64>, in_architect: &mut bool| {
@@ -2017,11 +2132,12 @@ pub mod aider {
             // Strip Aider's streamed/inline reasoning spans BEFORE interpreting any enclosed lines
             // as notices (`> …  `) or user prompts (`#### …  `), so thinking text can never leak
             // into status, history, or architect handoffs.
-            if let Some(closer) = in_reasoning {
-                if is_cancel_record_line(line) {
+            if let Some((closer, interrupted)) = in_reasoning {
+                if is_explicit_ctrl_c_line(line) || (interrupted && prev_blank && is_aider_prompt_line(line)) {
                     in_reasoning = None;
                 } else if let Some(after) = find_reasoning_close(line, closer) {
                     in_reasoning = None;
+                    after_cancel = false;
                     let after = after.trim();
                     if !after.is_empty() {
                         if agent_start.is_none() {
@@ -2046,6 +2162,9 @@ pub mod aider {
             if let Some((ch, len)) = code_fence {
                 if fence_close(trimmed, ch, len) {
                     code_fence = None;
+                    if agent_start.is_none() {
+                        agent_start = Some(offset);
+                    }
                     agent_lines.push(line.to_string());
                     prev_blank = false;
                     continue;
@@ -2059,6 +2178,9 @@ pub mod aider {
                     code_fence = None;
                     flush_agent(&mut blocks, &mut agent_lines, &mut agent_start);
                 } else {
+                    if agent_start.is_none() {
+                        agent_start = Some(offset);
+                    }
                     agent_lines.push(line.to_string());
                     prev_blank = line.trim().is_empty();
                     continue;
@@ -2083,6 +2205,8 @@ pub mod aider {
                 && let Some((closer, rest)) = enter_reasoning(line)
             {
                 flush_user(&mut blocks, &mut user_lines, &mut user_start, &mut in_architect);
+                let interrupted = after_cancel;
+                after_cancel = false;
                 if let Some(after) = find_reasoning_close(rest, closer) {
                     let after = after.trim();
                     if !after.is_empty() {
@@ -2096,7 +2220,7 @@ pub mod aider {
                         prev_blank = true;
                     }
                 } else {
-                    in_reasoning = Some(closer);
+                    in_reasoning = Some((closer, interrupted));
                     prev_blank = false;
                 }
                 after_notice = false;
@@ -2111,6 +2235,7 @@ pub mod aider {
                 let rest = line.strip_prefix("#### ").unwrap_or("");
                 let cleaned = rest.strip_suffix("  ").unwrap_or(rest);
                 user_lines.push(cleaned.to_string());
+                after_cancel = false;
                 prev_blank = false;
                 after_notice = false;
             } else if line.starts_with("> ")
@@ -2127,8 +2252,10 @@ pub mod aider {
                     blocks.clear();
                     boundary_offset = Some(offset);
                     whole = true;
+                    after_cancel = false;
                 } else if is_cancel_notice(body) {
                     blocks.push(Block::Cancel(offset));
+                    after_cancel = true;
                 }
                 let ended = notice_ends_here(&raw_lines, idx);
                 in_notice = !ended;
@@ -2150,6 +2277,7 @@ pub mod aider {
                     code_fence = Some((ch, len));
                 }
                 agent_lines.push(line.to_string());
+                after_cancel = false;
                 prev_blank = false;
                 after_notice = false;
             }
@@ -2159,40 +2287,55 @@ pub mod aider {
         ParsedBlocks { boundary_offset, whole, blocks }
     }
 
-    fn read_window_for_index(index: &AiderLogIndex, path: &Path, max_bytes: u64) -> Option<ParsedBlocks> {
-        let len = index.len();
-        let window_start = len.saturating_sub(max_bytes);
+    fn read_window_for_index(index: &mut AiderLogIndex, path: &Path, max_bytes: u64) -> Option<ParsedBlocks> {
+        let fid = index.file_id()?;
+        let verified_len = index.verified_len();
+        let window_start = verified_len.saturating_sub(max_bytes);
         let boundary = index.boundary_offset();
         if let Some(b) = boundary
             && b >= window_start
         {
-            let (raw_off, raw_text) = read_from(path, b, false)?;
+            let (raw_off, raw_text, n) = read_from_bounded(path, fid, b, verified_len, false)?;
+            index.window_bytes_read += n;
             let (body_offset, body) = match raw_text.find('\n') {
                 Some(nl) => (raw_off + (nl + 1) as u64, &raw_text[nl + 1..]),
                 None => (raw_off + raw_text.len() as u64, ""),
             };
-            return Some(parse_blocks(body_offset, Some(b), true, index.architect_at_boundary, None, None, body));
+            let init = Checkpoint {
+                offset: body_offset,
+                fence: None,
+                reasoning: None,
+                architect: index.architect_at_boundary,
+                at_reply_start: true,
+                after_cancel: false,
+            };
+            return Some(parse_blocks(body_offset, Some(b), true, init, body));
         }
-        let (actual_off, text) = read_from(path, window_start, window_start > 0)?;
+        let (actual_off, text, n) = read_from_bounded(path, fid, window_start, verified_len, window_start > 0)?;
+        index.window_bytes_read += n;
         let whole = boundary.is_none() && actual_off == 0;
-        let (initial_fence, initial_reasoning, initial_architect) =
-            if actual_off > 0 { index.state_at(path, actual_off) } else { (None, None, false) };
-        Some(parse_blocks(actual_off, boundary, whole, initial_architect, initial_fence, initial_reasoning, &text))
+        let cp = if actual_off > 0 {
+            index.state_at(path, fid, actual_off)?
+        } else {
+            Checkpoint { offset: 0, fence: None, reasoning: None, architect: false, at_reply_start: true, after_cancel: false }
+        };
+        Some(parse_blocks(actual_off, boundary, whole, cp, &text))
     }
 
-    pub fn parse_meta_indexed(index: &mut AiderLogIndex, path: &Path, mtime: u64) -> ParsedStatus {
+    pub fn parse_meta_indexed(index: &mut AiderLogIndex, path: &Path, mtime: u64) -> Option<ParsedStatus> {
         let mut status = SessionStatus { since: Some(mtime), ..Default::default() };
         if !index.sync(path) {
-            return ParsedStatus { status, header_offset: None, turn_offset: None };
+            return None;
         }
+        let file_id = index.file_id()?;
+        let generation = index.generation();
         let header = index.latest_header().map(|(off, s)| (off, s.to_string()));
         let header_offset = header.as_ref().map(|(off, _)| *off);
+        let header_stamp = header.as_ref().map(|(_, stamp)| stamp.clone());
         if let Some((_, stamp)) = header {
             status.session_id = Some(format!("aider-{}", stamp.replace([' ', ':'], "-")));
         }
-        let Some(parsed) = read_window_for_index(index, path, TAIL_BYTES) else {
-            return ParsedStatus { status, header_offset, turn_offset: None };
-        };
+        let parsed = read_window_for_index(index, path, TAIL_BYTES)?;
         let mut state = State::Idle;
         let mut last_message: Option<String> = None;
         let mut turn_offset = parsed.boundary_offset;
@@ -2232,13 +2375,20 @@ pub mod aider {
         if state == State::Waiting {
             status.last_message = last_message;
         }
-        ParsedStatus { status, header_offset, turn_offset }
+        Some(ParsedStatus { status, file_id, generation, header_offset, header_stamp, turn_offset })
     }
 
     #[cfg(test)]
     pub fn parse_meta(path: &Path, mtime: u64) -> ParsedStatus {
         let mut index = AiderLogIndex::new();
-        parse_meta_indexed(&mut index, path, mtime)
+        parse_meta_indexed(&mut index, path, mtime).unwrap_or(ParsedStatus {
+            status: SessionStatus { since: Some(mtime), ..Default::default() },
+            file_id: 0,
+            generation: 0,
+            header_offset: None,
+            header_stamp: None,
+            turn_offset: None,
+        })
     }
 
     #[cfg(test)]
@@ -2246,12 +2396,12 @@ pub mod aider {
         parse_meta(path, mtime).status
     }
 
-    pub fn history_indexed(index: &mut AiderLogIndex, path: &Path) -> Option<AiderHistory> {
-        if !index.sync(path) {
-            return None;
-        }
+    fn history_from_synced(index: &mut AiderLogIndex, path: &Path) -> Option<AiderHistory> {
+        let file_id = index.file_id()?;
+        let generation = index.generation();
         let header = index.latest_header().map(|(off, s)| (off, s.to_string()));
         let header_offset = header.as_ref().map(|(off, _)| *off);
+        let header_stamp = header.as_ref().map(|(_, stamp)| stamp.clone());
         let parsed = read_window_for_index(index, path, crate::history::TAIL_BYTES)?;
         let mut out = Vec::new();
         for block in parsed.blocks {
@@ -2264,7 +2414,28 @@ pub mod aider {
         let total = out.len();
         let messages = keep_recent(out);
         let whole = parsed.whole && messages.len() == total;
-        Some(AiderHistory { header_offset, boundary_offset: parsed.boundary_offset, chat: Chat { messages, whole } })
+        Some(AiderHistory {
+            file_id,
+            generation,
+            header_offset,
+            header_stamp,
+            boundary_offset: parsed.boundary_offset,
+            chat: Chat { messages, whole },
+        })
+    }
+
+    pub fn history_indexed(index: &mut AiderLogIndex, path: &Path) -> Option<AiderHistory> {
+        if !index.sync(path) {
+            return None;
+        }
+        history_from_synced(index, path)
+    }
+
+    /// Test hook that reads the visible history window from an already-synced index without
+    /// re-syncing, letting tests deterministically inject an append between `sync` and window read.
+    #[cfg(test)]
+    pub fn history_after_sync(index: &mut AiderLogIndex, path: &Path) -> Option<AiderHistory> {
+        history_from_synced(index, path)
     }
 
     #[cfg(test)]

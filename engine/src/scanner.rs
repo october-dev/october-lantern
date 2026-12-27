@@ -33,8 +33,8 @@ pub struct Scanner {
     /// session header to the same file, this process is marked contested/ambiguous so it never
     /// inherits the newer conversation.
     aider_owners: HashMap<u32, AiderOwner>,
-    /// Cached Aider parse results keyed by path and `(len, mtime)`.
-    aider_cache: HashMap<PathBuf, (u64, std::time::SystemTime, crate::readers::aider::ParsedStatus)>,
+    /// Cached Aider parse results keyed by path and `(file_id, len, mtime)`.
+    aider_cache: HashMap<PathBuf, (u64, u64, std::time::SystemTime, crate::readers::aider::ParsedStatus)>,
     /// Incremental Aider log index per canonical history path so long sessions never reread the
     /// prefix on appends and status/history share one consistent boundary state.
     aider_logs: HashMap<PathBuf, crate::readers::aider::AiderLogIndex>,
@@ -69,7 +69,10 @@ struct AiderSince {
 
 pub(crate) struct AiderOwner {
     pub(crate) path: PathBuf,
+    pub(crate) file_id: u64,
+    pub(crate) generation: u64,
     pub(crate) header_offset: Option<u64>,
+    pub(crate) header_stamp: Option<String>,
     pub(crate) contested: bool,
 }
 
@@ -640,7 +643,20 @@ impl Scanner {
             let Some(hist) = crate::readers::aider::history_indexed(index, &norm) else {
                 return Some(Err(crate::history::ReadFailed));
             };
-            if !self.check_aider_owner(agent.pid, agent.start_time, &norm, hist.header_offset) {
+            if hist.header_offset.is_none() {
+                // Empty or partial new file with no complete session header yet: don't record a
+                // headerless owner; wait until the first complete header lands.
+                return Some(Ok(Default::default()));
+            }
+            if !self.check_aider_owner(
+                agent.pid,
+                agent.start_time,
+                &norm,
+                hist.file_id,
+                hist.generation,
+                hist.header_offset,
+                hist.header_stamp.as_deref(),
+            ) {
                 return None;
             }
             let boundary = match hist.boundary_offset {
@@ -650,7 +666,8 @@ impl Scanner {
                 }
                 None => self.aider_boundaries.get(&agent.pid).filter(|(p, _)| *p == norm).map(|(_, off)| *off).unwrap_or(0),
             };
-            let source_key = format!("{}@{boundary}", norm.to_string_lossy());
+            let stamp_part = hist.header_stamp.as_deref().unwrap_or("");
+            let source_key = format!("{}@{}@{stamp_part}@{boundary}", norm.to_string_lossy(), hist.file_id);
             let history = crate::history::History::of(&source_key, hist.chat);
             self.remember_history(&agent.id, stamp, &history);
             return Some(Ok(history));
@@ -839,11 +856,31 @@ impl Scanner {
                         let Some(mut parsed) = self.parse_aider(&norm) else {
                             return (None, SessionMatch::None);
                         };
-                        if !self.check_aider_owner(p.pid, p.start_time, &norm, parsed.header_offset) {
+                        if parsed.header_offset.is_none() {
+                            // Empty or partial new file with no complete header yet: stay Idle
+                            // without locking a permanent headerless owner.
+                            return (Some(idle()), SessionMatch::None);
+                        }
+                        if !self.check_aider_owner(
+                            p.pid,
+                            p.start_time,
+                            &norm,
+                            parsed.file_id,
+                            parsed.generation,
+                            parsed.header_offset,
+                            parsed.header_stamp.as_deref(),
+                        ) {
                             return (None, SessionMatch::Ambiguous);
                         }
-                        if let Some(off) = self.aider_owners.get(&p.pid).and_then(|e| e.header_offset) {
-                            parsed.status.session_id = Some(crate::history::source_id(&format!("{}@{off}", norm.to_string_lossy())));
+                        if let Some(owner) = self.aider_owners.get(&p.pid)
+                            && let Some(off) = owner.header_offset
+                        {
+                            let stamp_part = owner.header_stamp.as_deref().unwrap_or("");
+                            parsed.status.session_id = Some(crate::history::source_id(&format!(
+                                "{}@{}@{stamp_part}@{off}",
+                                norm.to_string_lossy(),
+                                owner.file_id
+                            )));
                         }
                         self.stabilize_aider_since(p.pid, parsed.turn_offset, &mut parsed.status);
                         let m = if exact { SessionMatch::Exact } else { SessionMatch::Guessed };
@@ -902,7 +939,9 @@ impl Scanner {
         let meta = std::fs::metadata(path).ok()?;
         let modified = meta.modified().ok()?;
         let len = meta.len();
-        if let Some((cached_len, cached_mod, parsed)) = self.aider_cache.get(path)
+        let fid = crate::platform::file_id(&meta);
+        if let Some((cached_fid, cached_len, cached_mod, parsed)) = self.aider_cache.get(path)
+            && *cached_fid == fid
             && *cached_len == len
             && *cached_mod == modified
         {
@@ -910,8 +949,8 @@ impl Scanner {
         }
         let mtime = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         let index = self.aider_logs.entry(path.to_path_buf()).or_default();
-        let parsed = crate::readers::aider::parse_meta_indexed(index, path, mtime);
-        self.aider_cache.insert(path.to_path_buf(), (len, modified, parsed.clone()));
+        let parsed = crate::readers::aider::parse_meta_indexed(index, path, mtime)?;
+        self.aider_cache.insert(path.to_path_buf(), (parsed.file_id, len, modified, parsed.clone()));
         Some(parsed)
     }
 
@@ -941,12 +980,28 @@ impl Scanner {
     ///     earlier run's session.
     ///   - A single header at/after `start_time` is accepted regardless of startup duration (no
     ///     arbitrary upper-bound timeout).
-    pub(crate) fn check_aider_owner(&mut self, pid: u32, start_time: u64, path: &std::path::Path, header_offset: Option<u64>) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_aider_owner(
+        &mut self,
+        pid: u32,
+        start_time: u64,
+        path: &std::path::Path,
+        file_id: u64,
+        generation: u64,
+        header_offset: Option<u64>,
+        header_stamp: Option<&str>,
+    ) -> bool {
         let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(entry) = self.aider_owners.get_mut(&pid)
             && entry.path == norm
         {
             if entry.contested {
+                return false;
+            }
+            if entry.file_id != file_id || entry.generation != generation || entry.header_stamp.as_deref() != header_stamp {
+                // Underlying file was replaced or truncated while this PID was live (even if the
+                // new file's first header lands at the same offset): invalidate ownership.
+                entry.contested = true;
                 return false;
             }
             match (entry.header_offset, header_offset) {
@@ -968,14 +1023,33 @@ impl Scanner {
             let now_secs = self.aider_now_secs();
             let headers = index.headers();
             let mut plausible_after = 0usize;
+            let mut any_unknown = false;
             for (_, stamp) in headers {
                 let ht = crate::readers::aider::header_instants(stamp, tz.as_deref());
-                if crate::readers::aider::instant_at_or_after(&ht, start_time, now_secs) == Some(true) {
-                    plausible_after += 1;
+                match crate::readers::aider::instant_at_or_after(&ht, start_time, now_secs) {
+                    Some(true) => plausible_after += 1,
+                    Some(false) => {}
+                    None => any_unknown = true,
+                }
+            }
+            if any_unknown && let Some((_, latest_stamp)) = headers.last() {
+                let elapsed = (now_secs - start_time as i64).max(0);
+                if let Ok(latest_ndt) = chrono::NaiveDateTime::parse_from_str(latest_stamp, "%Y-%m-%d %H:%M:%S") {
+                    let mut within_elapsed = 0usize;
+                    for (_, stamp) in headers {
+                        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S") {
+                            let diff = (latest_ndt - ndt).num_seconds();
+                            if diff >= 0 && diff <= elapsed {
+                                within_elapsed += 1;
+                            }
+                        }
+                    }
+                    plausible_after = plausible_after.max(within_elapsed);
                 }
             }
             if plausible_after >= 2 {
-                self.aider_owners.insert(pid, AiderOwner { path: norm, header_offset: None, contested: true });
+                self.aider_owners
+                    .insert(pid, AiderOwner { path: norm, file_id, generation, header_offset: None, header_stamp: None, contested: true });
                 return false;
             }
             if let Some((_, latest_stamp)) = headers.last() {
@@ -985,7 +1059,10 @@ impl Scanner {
                 }
             }
         }
-        self.aider_owners.insert(pid, AiderOwner { path: norm, header_offset, contested: false });
+        self.aider_owners.insert(
+            pid,
+            AiderOwner { path: norm, file_id, generation, header_offset, header_stamp: header_stamp.map(String::from), contested: false },
+        );
         true
     }
 
@@ -1061,9 +1138,9 @@ impl Scanner {
     }
 
     #[cfg(test)]
-    pub(crate) fn aider_log_bytes_read(&self, path: &std::path::Path) -> u64 {
+    pub(crate) fn aider_read_stats(&self, path: &std::path::Path) -> (u64, u64, u64) {
         let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        self.aider_logs.get(&norm).map(|i| i.bytes_read()).unwrap_or(0)
+        self.aider_logs.get(&norm).map(|i| i.read_stats()).unwrap_or((0, 0, 0))
     }
 
     #[cfg(test)]
@@ -1112,10 +1189,24 @@ pub(crate) fn hide_ambiguous_aider(agents: &mut [Agent], paths: &HashMap<u32, Pa
                     if o.path == *norm {
                         o.contested = true;
                     } else {
-                        *o = AiderOwner { path: norm.clone(), header_offset: None, contested: true };
+                        *o = AiderOwner {
+                            path: norm.clone(),
+                            file_id: 0,
+                            generation: 0,
+                            header_offset: None,
+                            header_stamp: None,
+                            contested: true,
+                        };
                     }
                 })
-                .or_insert_with(|| AiderOwner { path: norm.clone(), header_offset: None, contested: true });
+                .or_insert_with(|| AiderOwner {
+                    path: norm.clone(),
+                    file_id: 0,
+                    generation: 0,
+                    header_offset: None,
+                    header_stamp: None,
+                    contested: true,
+                });
             clear_ambiguous(a);
         }
     }
