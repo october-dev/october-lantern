@@ -1442,7 +1442,7 @@ pub mod aider {
     }
 
     fn is_clear_notice(body: &str) -> bool {
-        body == "All messages dropped." || body == "All files dropped and chat history cleared."
+        matches!(body, "All chat history cleared." | "All messages dropped." | "All files dropped and chat history cleared.")
     }
 
     fn is_cancel_notice(body: &str) -> bool {

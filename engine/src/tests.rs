@@ -2677,7 +2677,7 @@ fn aider_ownership_boundaries_and_stable_ids() {
     assert_eq!(c1_more.messages[1].id, ids1[1]);
 
     // `/clear` changes boundary offset, starts empty conversation, and resets status to Idle.
-    let cleared = format!("{conv1_more}\n#### /clear  \n> All messages dropped.  \n");
+    let cleared = format!("{conv1_more}\n#### /clear  \n> All chat history cleared.  \n");
     fs::write(&explicit_a, &cleared).unwrap();
     let (b_clear, c_clear) = aider::history_with_boundary(&explicit_a).unwrap();
     assert!(b_clear > b1, "`/clear` must advance conversation boundary");
