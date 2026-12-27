@@ -1499,7 +1499,47 @@ pub mod aider {
             return false;
         }
         let lower = inner.to_ascii_lowercase();
-        lower.contains("think") || lower.contains("thought") || lower.contains("reason") || lower.contains("reflect")
+        !matches!(
+            lower.as_str(),
+            "div"
+                | "span"
+                | "p"
+                | "a"
+                | "ul"
+                | "ol"
+                | "li"
+                | "table"
+                | "tr"
+                | "td"
+                | "th"
+                | "thead"
+                | "tbody"
+                | "form"
+                | "input"
+                | "button"
+                | "section"
+                | "article"
+                | "header"
+                | "footer"
+                | "main"
+                | "nav"
+                | "html"
+                | "head"
+                | "body"
+                | "script"
+                | "style"
+                | "pre"
+                | "code"
+                | "blockquote"
+                | "svg"
+                | "g"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+        )
     }
 
     /// Strips Aider's streamed reasoning section (`<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>`
@@ -1513,11 +1553,14 @@ pub mod aider {
             if let Some(pos) = rest.find(REASONING_CLOSER) {
                 return rest[pos + REASONING_CLOSER.len()..].trim().to_string();
             }
+            let segments: Vec<&str> = rest.split('\n').collect();
             let mut cursor = 0usize;
-            for segment in rest.split('\n') {
+            for (i, &segment) in segments.iter().enumerate() {
                 let line = segment.strip_suffix('\r').unwrap_or(segment);
                 let next_cursor = (cursor + segment.len() + 1).min(rest.len());
-                if is_reasoning_closing_tag_line(line) {
+                let prev_blank = i == 0 || segments[i - 1].trim().is_empty();
+                let next_blank = i + 1 >= segments.len() || segments[i + 1].trim().is_empty();
+                if prev_blank && next_blank && is_reasoning_closing_tag_line(line) {
                     return rest[next_cursor..].trim().to_string();
                 }
                 cursor = next_cursor;
