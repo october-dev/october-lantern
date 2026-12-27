@@ -1289,16 +1289,18 @@ pub mod aider {
         f.seek(SeekFrom::Start(base)).ok()?;
         let mut buf = Vec::with_capacity((len - base) as usize);
         f.read_to_end(&mut buf).ok()?;
-        let mut text = String::from_utf8_lossy(&buf).into_owned();
-        if base > 0 {
-            if let Some(nl) = text.find('\n') {
+        let slice = if base > 0 {
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
                 base += (nl + 1) as u64;
-                text.drain(..=nl);
+                &buf[nl + 1..]
             } else {
-                base += text.len() as u64;
-                text.clear();
+                base += buf.len() as u64;
+                &[][..]
             }
-        }
+        } else {
+            &buf[..]
+        };
+        let text = String::from_utf8_lossy(slice).into_owned();
         Some((base, text))
     }
 
