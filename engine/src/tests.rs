@@ -2641,18 +2641,23 @@ fn aider_ownership_boundaries_and_stable_ids() {
     assert_eq!(distinct[0].session_match, crate::model::SessionMatch::Exact);
     assert_eq!(distinct[1].session_match, crate::model::SessionMatch::Exact);
 
-    // One-shot process appending a header while interactive Aider stays open marks the open PID contested.
+    // Quick restart: scanning a newly started Aider before it writes its own header must not lock
+    // ownership to the previous run's header or mark the new run contested when its header lands.
     let mut scan = scanner::Scanner::new();
     let s1 = format!("{header1}\n#### first  \n\nAnswer one.\n");
     fs::write(&root_log, &s1).unwrap();
     let m1 = aider::parse_meta(&root_log, 100);
-    assert!(scan.check_aider_owner(401, &root_log, m1.header_offset));
+    assert!(scan.check_aider_owner(400, &root_log, m1.header_offset, false));
 
     let s2 = format!("{s1}\n# aider chat started at 2026-12-25 02:05:00\n\n> Aider v0.86.1  \n\n#### oneshot  \n\nOne-shot answer.\n");
     fs::write(&root_log, &s2).unwrap();
     let m2 = aider::parse_meta(&root_log, 200);
     assert_ne!(m1.header_offset, m2.header_offset);
-    assert!(!scan.check_aider_owner(401, &root_log, m2.header_offset), "interactive Aider must not inherit one-shot header");
+    assert!(scan.check_aider_owner(400, &root_log, m2.header_offset, true), "new process's own first header must not contest it");
+
+    // One-shot process appending a header while interactive Aider stays open marks the open PID contested.
+    assert!(scan.check_aider_owner(401, &root_log, m1.header_offset, true));
+    assert!(!scan.check_aider_owner(401, &root_log, m2.header_offset, true), "interactive Aider must not inherit one-shot header");
 
     // Stable byte-offset IDs and conversation boundaries across `/clear`, `/reset`, and new headers.
     let conv1 = format!("{header1}\n#### q1  \n\na1\n\n#### q2  \n\na2\n");

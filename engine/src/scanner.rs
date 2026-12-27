@@ -656,11 +656,15 @@ impl Scanner {
     /// says (a file an earlier process wrote in the same second as this one started is still
     /// before it), else its whole second.
     fn started_at_ms(&self, agent: &Agent) -> u64 {
-        match self.started_ms.get(&agent.pid) {
+        self.started_ms_for(agent.pid, agent.start_time)
+    }
+
+    fn started_ms_for(&self, pid: u32, start_time: u64) -> u64 {
+        match self.started_ms.get(&pid) {
             // The same process (its whole-second start matches), and a millisecond time that agrees
             // with it (Linux works out boot time two ways, which can differ by a second).
-            Some(&(secs, ms)) if secs == agent.start_time && ms > 0 && (ms / 1000).abs_diff(secs) <= 1 => ms,
-            _ => agent.start_time.saturating_mul(1000),
+            Some(&(secs, ms)) if secs == start_time && ms > 0 && (ms / 1000).abs_diff(secs) <= 1 => ms,
+            _ => start_time.saturating_mul(1000),
         }
     }
 
@@ -790,7 +794,8 @@ impl Scanner {
                         let Some(mut parsed) = self.parse_aider(&path) else {
                             return (None, SessionMatch::None);
                         };
-                        if !self.check_aider_owner(p.pid, &path, parsed.header_offset) {
+                        let written_since_start = parsed.status.since.is_some_and(|m| m >= self.started_ms_for(p.pid, p.start_time));
+                        if !self.check_aider_owner(p.pid, &path, parsed.header_offset, written_since_start) {
                             return (None, SessionMatch::Ambiguous);
                         }
                         self.stabilize_aider_since(p.pid, parsed.turn_offset, &mut parsed.status);
@@ -861,24 +866,34 @@ impl Scanner {
         Some(parsed)
     }
 
-    /// Tracks the first session header offset observed for a live Aider PID. If another process
-    /// (a second interactive Aider or a one-shot run) appends a newer `# aider chat started at …`
-    /// header to the same file, this PID is marked contested so it never inherits that session.
-    pub(crate) fn check_aider_owner(&mut self, pid: u32, path: &std::path::Path, header_offset: Option<u64>) -> bool {
+    /// Tracks the first session header offset observed for a live Aider PID once the file has been
+    /// written since that process started. If another process (a second interactive Aider or a
+    /// one-shot run) appends a newer `# aider chat started at …` header to the same file, this PID
+    /// is marked contested so it never inherits that session.
+    pub(crate) fn check_aider_owner(
+        &mut self,
+        pid: u32,
+        path: &std::path::Path,
+        header_offset: Option<u64>,
+        written_since_start: bool,
+    ) -> bool {
         let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(entry) = self.aider_owners.get_mut(&pid)
             && entry.path == norm
         {
-            if let (Some(prev), Some(curr)) = (entry.header_offset, header_offset)
-                && prev != curr
-            {
-                entry.contested = true;
-            } else if entry.header_offset.is_none() && header_offset.is_some() {
-                entry.header_offset = header_offset;
+            if written_since_start {
+                if let (Some(prev), Some(curr)) = (entry.header_offset, header_offset)
+                    && prev != curr
+                {
+                    entry.contested = true;
+                } else if entry.header_offset.is_none() && header_offset.is_some() {
+                    entry.header_offset = header_offset;
+                }
             }
             return !entry.contested;
         }
-        self.aider_owners.insert(pid, AiderOwner { path: norm, header_offset, contested: false });
+        let locked = if written_since_start { header_offset } else { None };
+        self.aider_owners.insert(pid, AiderOwner { path: norm, header_offset: locked, contested: false });
         true
     }
 
