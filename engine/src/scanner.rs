@@ -35,6 +35,11 @@ pub struct Scanner {
     aider_owners: HashMap<u32, AiderOwner>,
     /// Cached Aider parse results keyed by path and `(len, mtime)`.
     aider_cache: HashMap<PathBuf, (u64, std::time::SystemTime, crate::readers::aider::ParsedStatus)>,
+    /// Incremental Aider log index per canonical history path so long sessions never reread the
+    /// prefix on appends and status/history share one consistent boundary state.
+    aider_logs: HashMap<PathBuf, crate::readers::aider::AiderLogIndex>,
+    #[cfg(test)]
+    aider_test_tz: HashMap<u32, String>,
     /// Last seen conversation boundary offset per Aider PID so `History::source` stays stable even
     /// if a >3 MiB conversation scrolls its header/clear out of the read window.
     aider_boundaries: HashMap<u32, (PathBuf, u64)>,
@@ -247,6 +252,9 @@ impl Scanner {
             aider_since: HashMap::new(),
             aider_owners: HashMap::new(),
             aider_cache: HashMap::new(),
+            aider_logs: HashMap::new(),
+            #[cfg(test)]
+            aider_test_tz: HashMap::new(),
             aider_boundaries: HashMap::new(),
             handles: HashMap::new(),
             opencode_cache: HashMap::new(),
@@ -301,6 +309,7 @@ impl Scanner {
         self.aider_owners.retain(|pid, _| live.contains(pid));
         self.aider_boundaries.retain(|pid, _| live.contains(pid));
         self.aider_cache.retain(|path, _| self.aider_paths.values().any(|p| p == path));
+        self.aider_logs.retain(|path, _| self.aider_paths.values().any(|p| p == path));
         self.handles.retain(|pid, (kind, _)| agents.iter().any(|(p, k)| p.pid == *pid && k == kind));
         self.opencode_cache.retain(|pid, _| live.contains(pid));
         self.goose_cache.retain(|pid, _| live.contains(pid));
@@ -627,10 +636,11 @@ impl Scanner {
             {
                 return Some(Ok(messages.clone()));
             }
-            let Some(hist) = crate::readers::aider::history_with_boundary(&norm) else {
+            let index = self.aider_logs.entry(norm.clone()).or_default();
+            let Some(hist) = crate::readers::aider::history_indexed(index, &norm) else {
                 return Some(Err(crate::history::ReadFailed));
             };
-            if !self.check_aider_owner(agent.pid, agent.start_time, &norm, hist.header_offset, hist.header_stamp.as_deref()) {
+            if !self.check_aider_owner(agent.pid, agent.start_time, &norm, hist.header_offset) {
                 return None;
             }
             let boundary = match hist.boundary_offset {
@@ -808,23 +818,28 @@ impl Scanner {
                 let Some(cwd) = p.cwd.as_deref() else { return (None, SessionMatch::None) };
                 match crate::readers::aider::session_file(cwd, p.start_time, args) {
                     Some((path, exact)) => {
-                        self.aider_paths.insert(p.pid, path.clone());
-                        let Some(mut parsed) = self.parse_aider(&path) else {
-                            return (None, SessionMatch::None);
-                        };
                         let norm = path.canonicalize().unwrap_or_else(|_| path.clone());
+                        self.aider_paths.insert(p.pid, norm.clone());
                         let already_owned = self.aider_owners.get(&p.pid).is_some_and(|e| e.path == norm);
                         if self.aider_owners.get(&p.pid).is_some_and(|e| e.path == norm && e.contested) {
+                            // Already contested: avoid opening or parsing a log whose contents cannot be published.
                             return (None, SessionMatch::Ambiguous);
                         }
                         let started_ms = self.started_ms_for(p.pid, p.start_time);
-                        let written_since_start = started_ms == 0 || parsed.status.since.is_some_and(|m| m >= started_ms);
-                        if !already_owned && !written_since_start {
+                        let mtime_ms = std::fs::metadata(&norm)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64);
+                        if !already_owned && started_ms > 0 && mtime_ms.is_some_and(|m| m < started_ms) {
                             // File was last written before this process started: don't publish an
                             // earlier process's title, answer, or Waiting state before this run writes.
                             return (Some(idle()), SessionMatch::None);
                         }
-                        if !self.check_aider_owner(p.pid, p.start_time, &norm, parsed.header_offset, parsed.header_stamp.as_deref()) {
+                        let Some(mut parsed) = self.parse_aider(&norm) else {
+                            return (None, SessionMatch::None);
+                        };
+                        if !self.check_aider_owner(p.pid, p.start_time, &norm, parsed.header_offset) {
                             return (None, SessionMatch::Ambiguous);
                         }
                         if let Some(off) = self.aider_owners.get(&p.pid).and_then(|e| e.header_offset) {
@@ -894,37 +909,44 @@ impl Scanner {
             return Some(parsed.clone());
         }
         let mtime = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        let parsed = crate::readers::aider::parse_meta(path, mtime);
+        let index = self.aider_logs.entry(path.to_path_buf()).or_default();
+        let parsed = crate::readers::aider::parse_meta_indexed(index, path, mtime);
         self.aider_cache.insert(path.to_path_buf(), (len, modified, parsed.clone()));
         Some(parsed)
     }
 
+    fn aider_tz(&self, pid: u32) -> Option<String> {
+        #[cfg(test)]
+        if let Some(tz) = self.aider_test_tz.get(&pid) {
+            return Some(tz.clone());
+        }
+        self.environ(pid, "TZ")
+    }
+
+    fn aider_now_secs(&self) -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    }
+
     /// Verifies and records session header ownership for a live Aider PID once the file has been
-    /// written since that process started. Rejects headers whose timestamp disagrees with
-    /// `start_time` (e.g. a later one-shot session observed after an engine restart, or an older
-    /// session modified by another process) and marks the PID contested if a new header appears
-    /// later. Used by both status scans and `Scanner::history`.
-    pub(crate) fn check_aider_owner(
-        &mut self,
-        pid: u32,
-        start_time: u64,
-        path: &std::path::Path,
-        header_offset: Option<u64>,
-        header_stamp: Option<&str>,
-    ) -> bool {
+    /// written since that process started.
+    ///
+    /// - Once a PID owns `header_offset`, any subsequent change to `header_offset` marks the PID
+    ///   permanently contested (another Aider process appended a new session header).
+    /// - On first observation of a PID, resolves all indexed headers in the writer process's `TZ`
+    ///   (via `Scanner::environ` + `chrono-tz`, or engine local time when unset) with explicit
+    ///   handling for unknown zones and DST two-instant ambiguity:
+    ///   - If 2+ headers were written at/after `start_time`, multiple plausible writers exist
+    ///     (e.g. an interactive Aider plus an already-exited one-off run) -> contested.
+    ///   - If the latest header is strictly before `start_time`, do not attach this process to an
+    ///     earlier run's session.
+    ///   - A single header at/after `start_time` is accepted regardless of startup duration (no
+    ///     arbitrary upper-bound timeout).
+    pub(crate) fn check_aider_owner(&mut self, pid: u32, start_time: u64, path: &std::path::Path, header_offset: Option<u64>) -> bool {
         let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let stamp_mismatch = start_time > 0
-            && header_stamp
-                .and_then(crate::readers::aider::header_epoch_range)
-                .is_some_and(|(earliest, latest)| earliest > start_time as i64 + 30 || latest + 15 < start_time as i64);
         if let Some(entry) = self.aider_owners.get_mut(&pid)
             && entry.path == norm
         {
             if entry.contested {
-                return false;
-            }
-            if stamp_mismatch {
-                entry.contested = true;
                 return false;
             }
             match (entry.header_offset, header_offset) {
@@ -939,9 +961,29 @@ impl Scanner {
                 _ => return true,
             }
         }
-        if stamp_mismatch {
-            self.aider_owners.insert(pid, AiderOwner { path: norm, header_offset: None, contested: true });
-            return false;
+        if start_time > 0
+            && let Some(index) = self.aider_logs.get(&norm)
+        {
+            let tz = self.aider_tz(pid);
+            let now_secs = self.aider_now_secs();
+            let headers = index.headers();
+            let mut plausible_after = 0usize;
+            for (_, stamp) in headers {
+                let ht = crate::readers::aider::header_instants(stamp, tz.as_deref());
+                if crate::readers::aider::instant_at_or_after(&ht, start_time, now_secs) == Some(true) {
+                    plausible_after += 1;
+                }
+            }
+            if plausible_after >= 2 {
+                self.aider_owners.insert(pid, AiderOwner { path: norm, header_offset: None, contested: true });
+                return false;
+            }
+            if let Some((_, latest_stamp)) = headers.last() {
+                let ht = crate::readers::aider::header_instants(latest_stamp, tz.as_deref());
+                if crate::readers::aider::instant_at_or_after(&ht, start_time, now_secs) == Some(false) {
+                    return false;
+                }
+            }
         }
         self.aider_owners.insert(pid, AiderOwner { path: norm, header_offset, contested: false });
         true
@@ -969,6 +1011,7 @@ impl Scanner {
         self.aider_owners.retain(|pid, _| live.contains(pid));
         self.aider_boundaries.retain(|pid, _| live.contains(pid));
         self.aider_cache.retain(|path, _| self.aider_paths.values().any(|p| p == path));
+        self.aider_logs.retain(|path, _| self.aider_paths.values().any(|p| p == path));
         self.started_ms = procs.iter().map(|p| (p.pid, (p.start_time, p.start_ms))).collect();
         let mut out = Vec::new();
         for p in procs {
@@ -1015,6 +1058,17 @@ impl Scanner {
     #[cfg(test)]
     pub(crate) fn aider_boundaries_len(&self) -> usize {
         self.aider_boundaries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aider_log_bytes_read(&self, path: &std::path::Path) -> u64 {
+        let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.aider_logs.get(&norm).map(|i| i.bytes_read()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_aider_test_env(&mut self, pid: u32, tz: &str) {
+        self.aider_test_tz.insert(pid, tz.to_string());
     }
 }
 

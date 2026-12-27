@@ -423,6 +423,19 @@ final class Assistant: ObservableObject {
         return model.agents.first { $0.tmux?.target.hasPrefix("\(session):") ?? false }
     }
 
+    /// Binds an Ask-launched Aider task's initial session (`baselineSource`) once the agent
+    /// snapshot carries `sessionId`, before any `/clear`.
+    static func bindAiderSession(_ sessionId: String?, in link: TaskLink) -> TaskLink {
+        var updated = link
+        if updated.sent != true, updated.kind == AgentKind.aider.rawValue,
+           updated.baselineSource == nil, let sessionId
+        {
+            updated.baselineSource = sessionId
+            updated.baseline = []
+        }
+        return updated
+    }
+
     /// Remembers which agent a task became and what it has said, as its messages arrive.
     func track(_ link: TaskLink, agent: Agent?, read: HistoryRead?) {
         guard let i = turns.lastIndex(where: { $0.task == link }) else { return }
@@ -433,12 +446,7 @@ final class Assistant: ObservableObject {
             let after = link.startedAt.map { " after \(Int(Date().timeIntervalSince($0))) s" } ?? ""
             AppLog.write("Ask Lantern: \(link.kind) task is agent \(agent.id)\(after)")
         }
-        if let agent, updated.sent != true, updated.kind == AgentKind.aider.rawValue,
-           updated.baselineSource == nil, let sessionId = agent.sessionId
-        {
-            updated.baselineSource = sessionId
-            updated.baseline = []
-        }
+        updated = Self.bindAiderSession(agent?.sessionId, in: updated)
         if let read { updated = Self.keeping(read, in: updated) }
         if updated != link { turns[i].task = updated }
     }
@@ -1381,6 +1389,10 @@ private struct TaskCard: View {
         }
         .padding(.vertical, 4)
         .onChange(of: agent?.id, initial: true) { _, _ in assistant.track(link, agent: agent, read: nil) }
+        .onChange(of: agent?.sessionId) { _, _ in
+            let currentRead = latest && agent?.id == model.watchedAgentId ? model.watchedRead : nil
+            assistant.track(link, agent: agent, read: currentRead)
+        }
         .onChange(of: model.watchedRead) { _, now in
             if latest, let agent, agent.id == model.watchedAgentId { assistant.track(link, agent: agent, read: now) }
         }

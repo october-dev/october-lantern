@@ -369,6 +369,14 @@ final class QuestionAndSendTests: XCTestCase {
         let unattached = HistoryRead(messages: [prompt, answer], source: nil, complete: true)
         XCTAssertNil(Assistant.keeping(unattached, in: aiderTask).start)
 
+        // Live ordering: history read arrives BEFORE the snapshot carries `agent.sessionId`, then
+        // `sessionId` arrives and reconciles the already-held read without needing another message.
+        let afterEarlyRead = Assistant.keeping(sessionA, in: Assistant.bindAiderSession(nil, in: aiderTask))
+        XCTAssertNil(afterEarlyRead.start, "before sessionId arrives, untimed read stays unplaced")
+        let afterSessionId = Assistant.keeping(sessionA, in: Assistant.bindAiderSession("A", in: afterEarlyRead))
+        XCTAssertEqual(afterSessionId.start?.id, "aider-120", "once sessionId arrives, existing watched read places the task immediately")
+        XCTAssertEqual(afterSessionId.transcript, [answer])
+
         // Bind launch-specific initial session source ("A") from agent.sessionId.
         aiderTask.baselineSource = "A"
         aiderTask.baseline = []
