@@ -2809,11 +2809,19 @@ fn aider_ownership_boundaries_and_stable_ids() {
     assert_eq!(med_chat.messages.len(), 90);
     assert!(med_chat.whole, "90 messages (< 120 keep_recent cap) with header in view must be complete");
 
-    // Stable source and byte-offset IDs survive a moving 3 MiB window AND an engine restart,
-    // `/clear` changes source, and `aider_boundaries` is pruned when the PID exits.
+    // Stable source and byte-offset IDs survive a moving 3 MiB window (even with fenced sample
+    // headers/clears before the tail) AND an engine restart, `/clear` changes source, and
+    // `aider_boundaries` is pruned when the PID exits.
     let big_header = format!("# aider chat started at {now_stamp}\n\n");
+    let fenced_noise = concat!(
+        "#### show sample  \n\n",
+        "```markdown\n",
+        "# aider chat started at 2020-01-01 00:00:00\n",
+        "> All chat history cleared.  \n",
+        "```\n\n",
+    );
     let big_pad = "x".repeat(crate::history::TAIL_BYTES as usize);
-    let big_before = format!("{big_header}#### pad  \n\n{big_pad}\n\n#### keep me  \n\nKept reply.\n");
+    let big_before = format!("{big_header}{fenced_noise}#### pad  \n\n{big_pad}\n\n#### keep me  \n\nKept reply.\n");
     fs::write(&explicit_b, &big_before).unwrap();
     let proc_big =
         mk_proc(801, now_secs, &dir, vec!["aider".into(), "--chat-history-file".into(), explicit_b.to_string_lossy().into_owned()]);

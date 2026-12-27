@@ -1423,59 +1423,55 @@ pub mod aider {
         (Some((header_offset, stamp)), body_offset, body)
     }
 
-    /// Scans backward before `limit` in chunks when a long conversation has scrolled its session
-    /// header or `/clear` boundary out of the tail read window, so `header_offset` and
-    /// `History::source` stay deterministic even across engine restarts.
+    /// Streams `0..limit` line-by-line when a long conversation has scrolled its session header or
+    /// `/clear` boundary out of the tail read window, tracking code fences so sample headers/clears
+    /// inside fenced Markdown examples are ignored and no header can ever be split across chunks.
     fn find_prior_boundaries(path: &Path, limit: u64) -> (Option<(u64, String)>, Option<u64>) {
-        const CHUNK: u64 = 256 * 1024;
-        let Ok(mut f) = fs::File::open(path) else { return (None, None) };
-        let mut end = limit;
+        use std::io::BufRead;
+        let Ok(f) = fs::File::open(path) else { return (None, None) };
+        let mut reader = std::io::BufReader::new(f.take(limit));
+        let mut buf = Vec::new();
+        let mut offset = 0u64;
+        let mut code_fence: Option<(char, usize)> = None;
+        let mut prev_blank = true;
+        let mut last_header: Option<(u64, String)> = None;
         let mut last_clear: Option<u64> = None;
-        while end > 0 {
-            let start = end.saturating_sub(CHUNK);
-            if f.seek(SeekFrom::Start(start)).is_err() {
+        while offset < limit {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+            if n == 0 {
                 break;
             }
-            let mut buf = vec![0u8; (end - start) as usize];
-            if f.read_exact(&mut buf).is_err() {
-                break;
-            }
-            let (base, slice) = if start > 0 {
-                match buf.iter().position(|&b| b == b'\n') {
-                    Some(nl) => (start + (nl + 1) as u64, &buf[nl + 1..]),
-                    None => {
-                        end = start;
-                        continue;
-                    }
+            let line_off = offset;
+            offset += n as u64;
+            let raw = buf.strip_suffix(b"\n").unwrap_or(&buf);
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let line = String::from_utf8_lossy(raw);
+            let trimmed = line.trim_start();
+            if let Some((ch, len)) = code_fence {
+                if fence_close(trimmed, ch, len) || is_cancel_record_line(&line) {
+                    code_fence = None;
+                    prev_blank = false;
+                } else {
+                    prev_blank = line.trim().is_empty();
                 }
+            } else if let Some(stamp) = is_header_line(&line) {
+                last_header = Some((line_off, stamp.to_string()));
+                last_clear = None;
+                prev_blank = false;
+            } else if line.starts_with("> ") && line.ends_with("  ") && is_clear_notice(line.strip_prefix("> ").unwrap_or("").trim()) {
+                last_clear = Some(line_off);
+                prev_blank = false;
             } else {
-                (0u64, &buf[..])
-            };
-            let text = String::from_utf8_lossy(slice);
-            let mut header_in_chunk: Option<(u64, String)> = None;
-            let mut clear_after_header: Option<u64> = None;
-            let mut cursor = 0usize;
-            for segment in text.split('\n') {
-                let line = segment.strip_suffix('\r').unwrap_or(segment);
-                let off = base + cursor as u64;
-                if let Some(stamp) = is_header_line(line) {
-                    header_in_chunk = Some((off, stamp.to_string()));
-                    clear_after_header = None;
-                } else if line.starts_with("> ") && line.ends_with("  ") && is_clear_notice(line.strip_prefix("> ").unwrap_or("").trim()) {
-                    clear_after_header = Some(off);
+                if let Some(fence) = fence_open(trimmed) {
+                    code_fence = Some(fence);
                 }
-                cursor += segment.len() + 1;
+                prev_blank = line.trim().is_empty();
             }
-            if let Some((hoff, stamp)) = header_in_chunk {
-                let boundary = last_clear.or(clear_after_header).unwrap_or(hoff);
-                return (Some((hoff, stamp)), Some(boundary));
-            }
-            if last_clear.is_none() {
-                last_clear = clear_after_header;
-            }
-            end = if start > 0 { base.saturating_sub(1).min(start) } else { 0 };
+            let _ = prev_blank;
         }
-        (None, last_clear)
+        let boundary = last_clear.or_else(|| last_header.as_ref().map(|(o, _)| *o));
+        (last_header, boundary)
     }
 
     fn is_closing_tag_line(line: &str) -> bool {
