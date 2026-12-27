@@ -352,7 +352,7 @@ final class QuestionAndSendTests: XCTestCase {
     func testUntimedStartedTaskAndClear() {
         let prompt = msg("aider-120", .user, "Make a poster", nil)
         let answer = msg("aider-160", .agent, "Poster ready.", nil)
-        let unattached = HistoryRead(source: nil, complete: true, messages: [prompt, answer])
+        let unattached = HistoryRead(messages: [prompt, answer], source: nil, complete: true)
         XCTAssertNil(Assistant.keeping(unattached, in: started()).start, "without a session source, untimed messages don't attach")
 
         let sessionA = read([prompt, answer], "A")
