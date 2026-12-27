@@ -2945,10 +2945,10 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
     assert_eq!(hist.messages.len(), 2);
     assert_eq!(hist.messages[1].text, "Short final answer.");
 
-    // B4a2: Streamed opener with custom closing tag (`</think>`) also extracts the final answer.
+    // B4a2: Streamed opener with custom closing tag (`</think>`) ignores HTML tags like `</div>` inside reasoning.
     let streamed_custom = format!(
         "# aider chat started at 2026-12-25 10:00:00\n\n#### summarize  \n\n\
-         <thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n{long_thought}\n\n</think>\n\nCustom-tag answer.\n"
+         <thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n{long_thought}\n</div>\nstill thinking\n\n</think>\n\nCustom-tag answer.\n"
     );
     fs::write(&log, &streamed_custom).unwrap();
     assert_eq!(aider::parse(&log, 410).last_message.as_deref(), Some("Custom-tag answer."));

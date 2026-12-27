@@ -1433,7 +1433,6 @@ pub mod aider {
         let mut buf = Vec::new();
         let mut offset = 0u64;
         let mut code_fence: Option<(char, usize)> = None;
-        let mut prev_blank = true;
         let mut last_header: Option<(u64, String)> = None;
         let mut last_clear: Option<u64> = None;
         while offset < limit {
@@ -1451,36 +1450,31 @@ pub mod aider {
             if let Some((ch, len)) = code_fence {
                 if fence_close(trimmed, ch, len) || is_cancel_record_line(&line) {
                     code_fence = None;
-                    prev_blank = false;
-                } else {
-                    prev_blank = line.trim().is_empty();
                 }
             } else if let Some(stamp) = is_header_line(&line) {
                 last_header = Some((line_off, stamp.to_string()));
                 last_clear = None;
-                prev_blank = false;
             } else if line.starts_with("> ") && line.ends_with("  ") && is_clear_notice(line.strip_prefix("> ").unwrap_or("").trim()) {
                 last_clear = Some(line_off);
-                prev_blank = false;
-            } else {
-                if let Some(fence) = fence_open(trimmed) {
-                    code_fence = Some(fence);
-                }
-                prev_blank = line.trim().is_empty();
+            } else if let Some(fence) = fence_open(trimmed) {
+                code_fence = Some(fence);
             }
-            let _ = prev_blank;
         }
         let boundary = last_clear.or_else(|| last_header.as_ref().map(|(o, _)| *o));
         (last_header, boundary)
     }
 
-    fn is_closing_tag_line(line: &str) -> bool {
+    fn is_reasoning_closing_tag_line(line: &str) -> bool {
         let trimmed = line.trim();
         let Some(inner) = trimmed.strip_prefix("</").and_then(|s| s.strip_suffix('>')) else {
             return false;
         };
         let mut chars = inner.chars();
-        chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        if !(chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+            return false;
+        }
+        let lower = inner.to_ascii_lowercase();
+        lower.contains("think") || lower.contains("thought") || lower.contains("reason") || lower.contains("reflect")
     }
 
     /// Strips Aider's streamed reasoning section (`<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>`
@@ -1498,7 +1492,7 @@ pub mod aider {
             for segment in rest.split('\n') {
                 let line = segment.strip_suffix('\r').unwrap_or(segment);
                 let next_cursor = (cursor + segment.len() + 1).min(rest.len());
-                if is_closing_tag_line(line) {
+                if is_reasoning_closing_tag_line(line) {
                     return rest[next_cursor..].trim().to_string();
                 }
                 cursor = next_cursor;
