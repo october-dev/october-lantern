@@ -1408,9 +1408,14 @@ pub mod aider {
         closer: ReasoningCloser,
         /// True when the thinking block was preceded by a Ctrl+C cancellation notice (`> ^C again to exit  `).
         interrupted: bool,
-        /// True once a blank-line-preceded non-blank Aider tool notice (`> …`) has been seen inside this
-        /// thinking block (e.g. token-limit exhaustion or a provider error mid-reply).
-        saw_notice: bool,
+        /// True once an Aider turn-ending notice (`> Tokens: … sent, … received.`, Ctrl+C,
+        /// `show_exhausted_error`, or a provider exception notice) has been seen inside this
+        /// thinking block.
+        saw_turn_end: bool,
+        /// True when the previous non-blank line inside this thinking block was a blank-line-preceded
+        /// slash command (`#### /…  `), carried across incremental reads and 256 KiB chunks so a
+        /// split clear/reset confirmation is resolved consistently.
+        pending_clear_cmd: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -1459,6 +1464,7 @@ pub mod aider {
         after_cancel: bool,
         fenced_candidates: Vec<BoundaryCandidate>,
         pending_checkpoints: Vec<Checkpoint>,
+        reasoning_clear_candidates: Vec<u64>,
         headers: Vec<(u64, String)>,
         last_clear: Option<u64>,
         in_architect: bool,
@@ -1491,6 +1497,7 @@ pub mod aider {
             self.after_cancel = false;
             self.fenced_candidates.clear();
             self.pending_checkpoints.clear();
+            self.reasoning_clear_candidates.clear();
             self.headers.clear();
             self.last_clear = None;
             self.in_architect = false;
@@ -1573,7 +1580,15 @@ pub mod aider {
         }
 
         pub fn boundary_offset(&self) -> Option<u64> {
-            self.last_clear.or_else(|| self.headers.last().map(|(off, _)| *off))
+            self.reasoning_clear_candidates.last().copied().or(self.last_clear).or_else(|| self.headers.last().map(|(off, _)| *off))
+        }
+
+        fn commit_reasoning_clear_candidates(&mut self) {
+            if let Some(off) = self.reasoning_clear_candidates.pop() {
+                self.last_clear = Some(off);
+                self.architect_at_boundary = self.in_architect;
+            }
+            self.reasoning_clear_candidates.clear();
         }
 
         pub fn verified_len(&self) -> u64 {
@@ -1719,18 +1734,33 @@ pub mod aider {
                 if let Some(mut rs) = self.in_reasoning {
                     let after = lines[idx + 1..].iter().map(|&(_, l)| l);
                     if should_exit_reasoning(rs, self.prev_blank, line, after) {
+                        self.commit_reasoning_clear_candidates();
                         self.in_reasoning = None;
                     } else if find_reasoning_close(line, rs.closer).is_some() {
+                        self.reasoning_clear_candidates.clear();
                         self.in_reasoning = None;
                         self.at_reply_start = false;
                         self.after_cancel = false;
                         self.prev_blank = false;
                         continue;
                     } else {
-                        if is_failure_notice(line) {
-                            rs.saw_notice = true;
-                            self.in_reasoning = Some(rs);
+                        if rs.pending_clear_cmd
+                            && line.starts_with("> ")
+                            && line.ends_with("  ")
+                            && is_clear_notice(line.strip_prefix("> ").unwrap_or("").trim())
+                        {
+                            self.reasoning_clear_candidates.push(line_off);
+                            rs.saw_turn_end = true;
+                            rs.pending_clear_cmd = false;
+                        } else if self.prev_blank && is_slash_command_line(line) {
+                            rs.pending_clear_cmd = true;
+                        } else if !line.trim().is_empty() {
+                            rs.pending_clear_cmd = false;
                         }
+                        if is_turn_end_notice(line) {
+                            rs.saw_turn_end = true;
+                        }
+                        self.in_reasoning = Some(rs);
                         self.prev_blank = line.trim().is_empty();
                         continue;
                     }
@@ -1837,7 +1867,7 @@ pub mod aider {
                     let interrupted = self.after_cancel;
                     self.after_cancel = false;
                     if find_reasoning_close(rest, closer).is_none() {
-                        self.in_reasoning = Some(ReasoningState { closer, interrupted, saw_notice: false });
+                        self.in_reasoning = Some(ReasoningState { closer, interrupted, saw_turn_end: false, pending_clear_cmd: false });
                     } else {
                         self.at_reply_start = false;
                     }
@@ -1891,10 +1921,22 @@ pub mod aider {
                         prev_blank = false;
                         continue;
                     } else {
-                        if is_failure_notice(line) {
-                            rs.saw_notice = true;
-                            cp.reasoning = Some(rs);
+                        if rs.pending_clear_cmd
+                            && line.starts_with("> ")
+                            && line.ends_with("  ")
+                            && is_clear_notice(line.strip_prefix("> ").unwrap_or("").trim())
+                        {
+                            rs.saw_turn_end = true;
+                            rs.pending_clear_cmd = false;
+                        } else if prev_blank && is_slash_command_line(line) {
+                            rs.pending_clear_cmd = true;
+                        } else if !line.trim().is_empty() {
+                            rs.pending_clear_cmd = false;
                         }
+                        if is_turn_end_notice(line) {
+                            rs.saw_turn_end = true;
+                        }
+                        cp.reasoning = Some(rs);
                         prev_blank = line.trim().is_empty();
                         continue;
                     }
@@ -1947,7 +1989,7 @@ pub mod aider {
                     let interrupted = cp.after_cancel;
                     cp.after_cancel = false;
                     if find_reasoning_close(rest, closer).is_none() {
-                        cp.reasoning = Some(ReasoningState { closer, interrupted, saw_notice: false });
+                        cp.reasoning = Some(ReasoningState { closer, interrupted, saw_turn_end: false, pending_clear_cmd: false });
                     } else {
                         cp.at_reply_start = false;
                     }
@@ -2075,56 +2117,66 @@ pub mod aider {
         line.strip_prefix("> ").is_some_and(|rest| rest.ends_with("  ") && rest.trim() == "^C again to exit")
     }
 
-    /// True for `#### /clear  ` or `#### /reset  `.
-    fn is_clear_command_line(line: &str) -> bool {
-        line.strip_prefix("#### ").and_then(|s| s.strip_suffix("  ")).map(str::trim).is_some_and(|cmd| cmd == "/clear" || cmd == "/reset")
+    /// True for any Aider slash command prompt line (`#### /clear  `, `#### /cle  `, `#### /reset  `, etc.).
+    fn is_slash_command_line(line: &str) -> bool {
+        line.strip_prefix("#### ").and_then(|s| s.strip_suffix("  ")).map(str::trim).is_some_and(|cmd| cmd.starts_with('/'))
     }
 
-    /// True when `line` is an Aider tool notice (`> <text>  `) recording a terminated request:
-    /// cancellation, token-limit exhaustion (`show_exhausted_error`), or a provider/API/network
-    /// error. Excludes ordinary Markdown blockquotes (like `>  ` or `> quoted idea  `) so a partial
-    /// read of a normal thinking reply stays `Working` until its closer arrives.
-    fn is_failure_notice(line: &str) -> bool {
+    /// True for Aider's token/cost usage report written by `calculate_and_show_tokens_and_cost`,
+    /// covering both the one-line format (`> Tokens: 8.2k sent, 8.2k received. …  `) and the
+    /// two-line cache-hit/cache-write format (`> Tokens: … sent, … cache hit, … received.\nCost: …  `).
+    fn is_usage_notice(line: &str) -> bool {
+        line.strip_prefix("> Tokens: ").is_some_and(|rest| rest.contains(" sent") && rest.contains(" received."))
+    }
+
+    /// True when `line` is an Aider turn-ending notice (`> …`) written after an assistant stream
+    /// finishes or fails: a usage report, Ctrl+C/cancel notice, `show_exhausted_error`'s
+    /// token-limit warning, or a Python/provider exception notice (`<NameError>: …` / `Retrying in …`).
+    ///
+    /// Ordinary quoted prose inside reasoning (such as `> quoted idea  ` or `> error handling  `)
+    /// returns `false` so partial reads before the genuine closer arrive stay `Working`.
+    fn is_turn_end_notice(line: &str) -> bool {
+        if is_usage_notice(line) {
+            return true;
+        }
         let Some(rest) = line.strip_prefix("> ") else { return false };
         if !rest.ends_with("  ") {
             return false;
         }
         let body = rest.trim();
-        if body.is_empty() {
-            return false;
+        if is_cancel_notice(body)
+            || (body.starts_with("Model ") && body.contains(" has hit a token limit!"))
+            || body.starts_with("Retrying in ")
+        {
+            return true;
         }
-        let lower = body.to_ascii_lowercase();
-        is_cancel_notice(body)
-            || lower.contains("error")
-            || lower.contains("exception")
-            || lower.contains("token limit")
-            || lower.contains("rate limit")
-            || lower.contains("context length")
-            || lower.contains("context window")
-            || lower.contains("exhausted")
-            || lower.contains("failed")
-            || lower.contains("timeout")
-            || lower.contains("timed out")
-            || lower.contains("unavailable")
-            || lower.contains("overloaded")
-            || lower.contains("quota")
-            || lower.contains("retrying in ")
-            || lower.contains("giving up")
-            || lower.contains("unable to ")
-            || lower.contains("connection ")
-            || lower.contains("bad gateway")
-            || lower.contains("bad request")
-            || lower.contains("unauthorized")
-            || lower.contains("forbidden")
-            || lower.contains("internal server")
-            || lower.contains("too many requests")
-            || lower.contains("status code")
-            || lower.contains("traceback")
+        if let Some((head, _)) = body.split_once(": ") {
+            let head = head.trim();
+            let is_ident = !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+            if is_ident && (head.ends_with("Error") || head.ends_with("Exception") || head.ends_with("Timeout")) {
+                return true;
+            }
+        }
+        false
     }
 
-    /// True when an unclosed reasoning block should exit before `line` across all three Aider
-    /// termination paths (Ctrl+C, token-limit exhaustion, and provider errors mid-reply), without
-    /// breaking completed reasoning containing quoted notices or apparent `#### ` prompts.
+    /// True when `lines_after` contains a matching closing tag for `closer` before any new session
+    /// header or new reasoning opener.
+    fn has_reasoning_closer_ahead<'a, I: Iterator<Item = &'a str>>(lines_after: I, closer: ReasoningCloser) -> bool {
+        for next in lines_after {
+            if is_header_line(next).is_some() || enter_reasoning(next).is_some() {
+                return false;
+            }
+            if find_reasoning_close(next, closer).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when an unclosed reasoning block should exit before `line` (Ctrl+C, token-limit
+    /// exhaustion, provider errors, silent prefill continuations, or reasoning-only responses
+    /// ending in a usage report), without breaking completed reasoning or partial pre-closer reads.
     fn should_exit_reasoning<'a, I: Iterator<Item = &'a str>>(state: ReasoningState, prev_blank: bool, line: &str, lines_after: I) -> bool {
         if is_header_line(line).is_some() || is_explicit_ctrl_c_line(line) {
             return true;
@@ -2135,41 +2187,10 @@ pub mod aider {
         if state.interrupted {
             return true;
         }
-        let iter = lines_after.peekable();
-        if is_clear_command_line(line) {
-            let mut look = iter;
-            if let Some(first_non_blank) = look.find(|l| !l.trim().is_empty())
-                && first_non_blank.starts_with("> ")
-                && first_non_blank.ends_with("  ")
-                && is_clear_notice(first_non_blank.strip_prefix("> ").unwrap_or("").trim())
-            {
-                return true;
-            }
+        if !state.saw_turn_end {
             return false;
         }
-        if !state.saw_notice {
-            return false;
-        }
-        let mut prev_clear_cmd = false;
-        for next in iter {
-            if is_header_line(next).is_some() || enter_reasoning(next).is_some() {
-                return true;
-            }
-            if prev_clear_cmd
-                && next.starts_with("> ")
-                && next.ends_with("  ")
-                && is_clear_notice(next.strip_prefix("> ").unwrap_or("").trim())
-            {
-                return true;
-            }
-            if find_reasoning_close(next, state.closer).is_some() {
-                return false;
-            }
-            if !next.trim().is_empty() {
-                prev_clear_cmd = is_clear_command_line(next);
-            }
-        }
-        true
+        !has_reasoning_closer_ahead(lines_after, state.closer)
     }
 
     /// True when a `> ` notice line ending in `"  "` actually terminates the notice rather than
@@ -2313,7 +2334,14 @@ pub mod aider {
             // as notices (`> …  `) or user prompts (`#### …  `), so thinking text can never leak
             // into status, history, or architect handoffs.
             if let Some(mut rs) = in_reasoning {
-                if should_exit_reasoning(rs, prev_blank, line, raw_lines[idx + 1..].iter().map(|&(_, l)| l)) {
+                let after_iter = raw_lines[idx + 1..].iter().map(|&(_, l)| l);
+                if should_exit_reasoning(rs, prev_blank, line, after_iter)
+                    || (rs.pending_clear_cmd
+                        && line.starts_with("> ")
+                        && line.ends_with("  ")
+                        && is_clear_notice(line.strip_prefix("> ").unwrap_or("").trim())
+                        && !has_reasoning_closer_ahead(raw_lines[idx + 1..].iter().map(|&(_, l)| l), rs.closer))
+                {
                     in_reasoning = None;
                 } else if let Some(after) = find_reasoning_close(line, rs.closer) {
                     in_reasoning = None;
@@ -2334,10 +2362,15 @@ pub mod aider {
                     after_notice = false;
                     continue;
                 } else {
-                    if is_failure_notice(line) {
-                        rs.saw_notice = true;
-                        in_reasoning = Some(rs);
+                    if prev_blank && is_slash_command_line(line) {
+                        rs.pending_clear_cmd = true;
+                    } else if !line.trim().is_empty() {
+                        rs.pending_clear_cmd = false;
                     }
+                    if is_turn_end_notice(line) {
+                        rs.saw_turn_end = true;
+                    }
+                    in_reasoning = Some(rs);
                     prev_blank = line.trim().is_empty();
                     continue;
                 }
@@ -2404,7 +2437,7 @@ pub mod aider {
                         prev_blank = true;
                     }
                 } else {
-                    in_reasoning = Some(ReasoningState { closer, interrupted, saw_notice: false });
+                    in_reasoning = Some(ReasoningState { closer, interrupted, saw_turn_end: false, pending_clear_cmd: false });
                     prev_blank = false;
                 }
                 after_notice = false;

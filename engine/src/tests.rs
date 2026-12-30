@@ -3074,20 +3074,41 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
         assert_ne!(h5.source, h4.source, "`/reset` after interrupted thinking must change source again");
         assert!(h5.messages.is_empty());
 
-        // B1 (token-limit exhaustion and generic provider error mid-thinking, without Ctrl+C):
+        // B1 (token-limit exhaustion, provider error, reasoning-only usage report, and silent
+        // prefill continuation + two-line cache usage report, all without Ctrl+C):
         // Both incremental appends and fresh reads must recover on the next prompt, plain answer,
-        // `/clear`, and `/reset`.
-        for (label, error_notice) in [
+        // later thinking reply, `/clear`, `/reset`, and abbreviated `/cle`.
+        for (idx_case, (label, ending_record)) in [
             (
                 "token-limit",
                 concat!(
+                    ">  \n",
                     "> Model deepseek-reasoner has hit a token limit!  \n",
                     "> Token limits are set by the model provider.  \n",
+                    "> Approximate context: 8.2k tokens sent, 8.2k received.  \n",
                     "> You can try /clear to clear the chat history.  \n",
                 ),
             ),
-            ("provider-error", "> APIError: upstream provider returned 503 Service Unavailable  \n"),
-        ] {
+            (
+                "provider-error",
+                concat!(
+                    "> APIError: upstream provider returned 503 Service Unavailable  \n",
+                    "> Check your provider status and try again.  \n",
+                ),
+            ),
+            ("reasoning-only-usage", "> Tokens: 8.2k sent, 8.2k received. Cost: $0.05 message, $0.12 session.  \n"),
+            (
+                "prefill-continuation-cache-usage",
+                concat!(
+                    "\nSilent prefill continuation answer text.\n\n",
+                    "> Tokens: 8.2k sent, 4.0k cache hit, 1.2k cache write, 8.2k received.\n",
+                    "Cost: $0.05 message, $0.12 session.  \n",
+                ),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let err_log = dir.join(format!("interrupted-thinking-{label}.md"));
             let initial = format!(
                 "# aider chat started at {stamp}\n\n\
@@ -3099,7 +3120,7 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
             );
             fs::write(&err_log, &initial).unwrap();
             let proc_e = crate::procs::Proc {
-                pid: if label == "token-limit" { 881 } else { 882 },
+                pid: 881 + idx_case as u32,
                 ppid: Some(1),
                 start_time: now_s,
                 start_ms: now_s * 1000,
@@ -3114,65 +3135,140 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
             assert_eq!(e0[0].state, State::Working, "{label}: partial unclosed thinking must be Working");
             let src_orig = s_err.history(&e0[0]).unwrap().unwrap().source.unwrap();
 
-            // Append failure notice, then next prompt.
-            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), error_notice.as_bytes()).unwrap();
+            // Append ending record (error or usage report), then next prompt.
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), ending_record.as_bytes()).unwrap();
             std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), b"\n#### retry prompt  \n")
                 .unwrap();
             let e1 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
-            assert_eq!(e1[0].state, State::Working, "{label}: prompt after failed thinking must show Working");
+            assert_eq!(e1[0].state, State::Working, "{label}: prompt after unfinished thinking must show Working");
             assert!(
                 s_err.history(&e1[0]).unwrap().unwrap().messages.iter().any(|m| m.text == "retry prompt"),
-                "{label}: prompt after failed thinking must appear in history"
+                "{label}: prompt after unfinished thinking must appear in history"
             );
 
             // Append a plain answer.
             std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), b"\nRecovered plain answer.\n")
                 .unwrap();
             let e2 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
-            assert_eq!(e2[0].state, State::Waiting, "{label}: plain answer after failed thinking must reach Waiting");
+            assert_eq!(e2[0].state, State::Waiting, "{label}: plain answer after unfinished thinking must reach Waiting");
             assert_eq!(e2[0].last_message.as_deref(), Some("Recovered plain answer."));
             // Fresh read must match the incremental scanner.
             let fresh_e2 = aider::parse(&err_log, 606);
             assert_eq!(fresh_e2.state, Some(State::Waiting));
             assert_eq!(fresh_e2.last_message.as_deref(), Some("Recovered plain answer."));
 
-            // Another failed thinking turn followed by `/clear` and `/reset`: source must change and
-            // conversation must start empty (so a saved Ask task keeps its own earlier answer).
-            let fail_then_clear = format!(
-                concat!(
-                    "\n#### another fail  \n\n",
-                    "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
-                    "Reasoning cut off again...\n",
-                    "{}",
-                    "\n#### /clear  \n> All chat history cleared.  \n",
-                ),
-                error_notice,
+            // Append a later thinking reply and verify it appears under its OWN prompt.
+            let later_thinking = concat!(
+                "\n#### follow-up thinking  \n\n",
+                "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+                "Follow-up reasoning.\n\n",
+                "</thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+                "Follow-up clean answer.\n",
             );
-            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), fail_then_clear.as_bytes())
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), later_thinking.as_bytes()).unwrap();
+            let e2b = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+            assert_eq!(e2b[0].state, State::Waiting);
+            assert_eq!(e2b[0].last_message.as_deref(), Some("Follow-up clean answer."));
+            let h2b = s_err.history(&e2b[0]).unwrap().unwrap();
+            let n = h2b.messages.len();
+            assert!(n >= 2);
+            assert_eq!(h2b.messages[n - 2].text, "follow-up thinking", "{label}: later thinking reply must keep its own prompt");
+            assert_eq!(h2b.messages[n - 1].text, "Follow-up clean answer.");
+            let fresh_h2b = aider::history(&err_log).unwrap();
+            assert_eq!(fresh_h2b.messages[fresh_h2b.messages.len() - 2].text, "follow-up thinking");
+            assert_eq!(fresh_h2b.messages[fresh_h2b.messages.len() - 1].text, "Follow-up clean answer.");
+
+            // Another unfinished thinking turn followed by SPLIT `/clear` (or `/cle` for usage-only):
+            // sync between the user command and confirmation, then confirm source changes and
+            // remains empty.
+            let clear_cmd = if label == "reasoning-only-usage" { "/cle" } else { "/clear" };
+            let fail_then_cmd = format!(
+                "\n#### another fail  \n\n\
+                 <thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n\
+                 Reasoning cut off again...\n\
+                 {ending_record}\n\
+                 #### {clear_cmd}  \n"
+            );
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), fail_then_cmd.as_bytes()).unwrap();
+            // Sync BEFORE confirmation arrives (split write!).
+            let _ = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), b"> All chat history cleared.  \n")
                 .unwrap();
             let e3 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
             let h3 = s_err.history(&e3[0]).unwrap().unwrap();
-            assert_ne!(h3.source.as_deref(), Some(src_orig.as_str()), "{label}: `/clear` after failed thinking must change source");
-            assert!(h3.messages.is_empty(), "{label}: `/clear` must start an empty conversation");
-            assert!(aider::history(&err_log).unwrap().messages.is_empty(), "{label}: fresh read after `/clear` must be empty");
+            assert_ne!(h3.source.as_deref(), Some(src_orig.as_str()), "{label}: split `{clear_cmd}` must change source");
+            assert!(h3.messages.is_empty(), "{label}: split `{clear_cmd}` must start an empty conversation");
+            assert!(aider::history(&err_log).unwrap().messages.is_empty(), "{label}: fresh read after `{clear_cmd}` must be empty");
 
-            let fail_then_reset = format!(
-                concat!(
-                    "\n#### fail before reset  \n\n",
-                    "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
-                    "Reasoning cut off before reset...\n",
-                    "{}",
-                    "\n#### /reset  \n> All files dropped and chat history cleared.  \n",
-                ),
-                error_notice,
+            // B2: For token-limit, grow the post-clear conversation beyond 3 MiB and verify the
+            // split clear's source NEVER reverts to `src_orig` once the clear leaves the 3 MiB window.
+            if label == "token-limit" {
+                let mut f = fs::OpenOptions::new().append(true).open(&err_log).unwrap();
+                std::io::Write::write_all(&mut f, b"\n#### post-clear prompt  \n\n").unwrap();
+                let short_line = "ordinary short line after split clear\n";
+                for _ in 0..90_000 {
+                    std::io::Write::write_all(&mut f, short_line.as_bytes()).unwrap();
+                }
+                let e3_grown = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+                let h3_grown = s_err.history(&e3_grown[0]).unwrap().unwrap();
+                assert_eq!(
+                    h3_grown.source, h3.source,
+                    "split `/clear` source must remain stable after >3 MiB growth pushes clear outside window"
+                );
+            }
+
+            // Split `/reset`: sync between command and confirmation.
+            let fail_then_reset_cmd = format!(
+                "\n#### fail before reset  \n\n\
+                 <thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n\
+                 Reasoning cut off before reset...\n\
+                 {ending_record}\n\
+                 #### /reset  \n"
             );
-            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), fail_then_reset.as_bytes())
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), fail_then_reset_cmd.as_bytes())
                 .unwrap();
+            let _ = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+            std::io::Write::write_all(
+                &mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(),
+                b"> All files dropped and chat history cleared.  \n",
+            )
+            .unwrap();
             let e4 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
             let h4 = s_err.history(&e4[0]).unwrap().unwrap();
-            assert_ne!(h4.source, h3.source, "{label}: `/reset` after failed thinking must change source again");
-            assert!(h4.messages.is_empty(), "{label}: `/reset` must start an empty conversation");
+            assert_ne!(h4.source, h3.source, "{label}: split `/reset` must change source again");
+            assert!(h4.messages.is_empty(), "{label}: split `/reset` must start an empty conversation");
         }
+
+        // B2: Cold file where `#### /clear  \n` ends the first 256 KiB indexing chunk and
+        // `> All chat history cleared.  \n` starts the second 256 KiB chunk (no preceding error
+        // notice). Cold index must still capture the clear boundary.
+        let chunk_log = dir.join("chunk-split-clear.md");
+        let mut chunk_content = format!(
+            "# aider chat started at {stamp}\n\n\
+             #### pre-clear  \n\n\
+             <thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n"
+        );
+        let cmd_suffix = "\n#### /clear  \n";
+        let target_chunk = 256 * 1024;
+        while chunk_content.len() + cmd_suffix.len() + 64 < target_chunk {
+            chunk_content.push_str("padding reasoning line to align clear command at 256 KiB end.\n");
+        }
+        let rem = target_chunk.saturating_sub(chunk_content.len() + cmd_suffix.len());
+        if rem > 1 {
+            chunk_content.push_str(&"x".repeat(rem - 1));
+            chunk_content.push('\n');
+        }
+        chunk_content.push_str(cmd_suffix);
+        assert!(chunk_content.len() <= target_chunk && chunk_content.len() + 30 > target_chunk);
+        chunk_content.push_str("> All chat history cleared.  \n");
+        fs::write(&chunk_log, &chunk_content).unwrap();
+        let mut cold_idx = aider::AiderLogIndex::new();
+        assert!(cold_idx.sync(&chunk_log));
+        assert!(
+            cold_idx.boundary_offset().unwrap() > 200_000,
+            "cold index must capture `/clear` when command and confirmation straddle a 256 KiB chunk"
+        );
+        assert!(aider::history_indexed(&mut cold_idx, &chunk_log).unwrap().chat.messages.is_empty());
     }
 
     // B4c2: Interrupted thinking containing an ordinary closing tag (`</widget>`) in its own paragraph
@@ -3193,8 +3289,9 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
     assert_eq!(st.last_message, None);
     assert_eq!(aider::history(&log).unwrap().messages.len(), 1);
 
-    // B4e: Record-shaped lines (`>  ` blank blockquote, `> quoted idea  `, and `#### fake prompt  `)
-    // inside default streamed reasoning must NOT split the block, end reasoning early, or leak thinking
+    // B4e: Record-shaped lines (`>  ` blank blockquote, `> error handling  `, `#### fake prompt  `,
+    // and a sample `#### /clear  \n> All chat history cleared.  `) inside default streamed reasoning
+    // must NOT split the block, reset the conversation, end reasoning early, or leak thinking
     // — including when an earlier partial read ends before the genuine closer arrives.
     let reasoning_prefix = concat!(
         "# aider chat started at 2026-12-25 10:00:00\n\n",
@@ -3202,7 +3299,7 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
         "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
         "First thought.\n\n",
         ">  \n\n",
-        "> quoted idea  \n\n",
+        "> error handling  \n\n",
         "#### fake prompt  \n\n",
         "More reasoning before closer.\n",
     );
@@ -3210,7 +3307,8 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
     fs::write(&log, reasoning_prefix).unwrap();
     let mut partial_idx = aider::AiderLogIndex::new();
     let st_partial = aider::parse_meta_indexed(&mut partial_idx, &log, 619).unwrap().status;
-    assert_eq!(st_partial.state, Some(State::Working), "partial thinking before closer must stay Working");
+    assert_eq!(st_partial.state, Some(State::Working), "partial thinking with `> error handling  ` before closer must stay Working");
+    assert_eq!(st_partial.last_message, None, "partial thinking before closer must keep reasoning hidden");
     std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&log).unwrap(), reasoning_closer.as_bytes()).unwrap();
     let st_done = aider::parse_meta_indexed(&mut partial_idx, &log, 620).unwrap().status;
     assert_eq!(st_done.state, Some(State::Waiting));
@@ -3222,6 +3320,30 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
     assert_eq!(hist.messages.len(), 2, "prompt-shaped line inside reasoning must not create a user message");
     assert_eq!(hist.messages[0].text, "design api");
     assert_eq!(hist.messages[1].text, "Clean final answer.");
+
+    // B2: Completed reasoning containing a sample `/clear` command AND confirmation before the
+    // genuine closer must neither reset the conversation nor expose the remaining reasoning.
+    let reasoning_with_sample_clear = concat!(
+        "# aider chat started at 2026-12-25 10:00:00\n\n",
+        "#### explain clear  \n\n",
+        "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+        "Example of clearing:\n\n",
+        "#### /clear  \n",
+        "> All chat history cleared.  \n\n",
+        "Remaining secret reasoning.\n\n",
+        "</thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+        "Use `/clear` to reset chat history.\n",
+    );
+    fs::write(&log, reasoning_with_sample_clear).unwrap();
+    let mut sample_clear_idx = aider::AiderLogIndex::new();
+    let st_sc = aider::parse_meta_indexed(&mut sample_clear_idx, &log, 625).unwrap();
+    assert_eq!(st_sc.status.state, Some(State::Waiting));
+    assert_eq!(st_sc.status.last_message.as_deref(), Some("Use `/clear` to reset chat history."));
+    assert_eq!(sample_clear_idx.boundary_offset(), Some(0), "sample `/clear` inside completed reasoning must not move boundary");
+    let hist_sc = aider::history_indexed(&mut sample_clear_idx, &log).unwrap();
+    assert_eq!(hist_sc.chat.messages.len(), 2);
+    assert_eq!(hist_sc.chat.messages[0].text, "explain clear");
+    assert_eq!(hist_sc.chat.messages[1].text, "Use `/clear` to reset chat history.");
 
     // B4f: Leading inline `<think>draft</think>` with NO whitespace after `<think>` followed by answer.
     let inline_no_space =
