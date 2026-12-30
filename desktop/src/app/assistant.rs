@@ -639,7 +639,11 @@ impl Lantern {
                         if sessions.is_empty() { "none".into() } else { sessions.join(", ") }
                     ));
                 }
+                // Aider history carries untimed messages and a session ID that survives `/clear`,
+                // so desktop task cards keep status/delivery only until general source/ID task
+                // placement exists (Aider's own conversation view from the agent list still works).
                 if Some(turn.id) == latest
+                    && link.kind.as_str() != AgentKind::AIDER
                     && let Some(watched) = &model.assistant.watched
                     && agent == Some(watched.agent_id.as_str())
                     && !watched.messages.is_empty()
@@ -658,7 +662,11 @@ impl Lantern {
     /// without disturbing it), while Ask Lantern's conversation shows (Swift `AppModel.watch`).
     fn watch_tick(&mut self) {
         let showing = self.model.panel == Some(PanelMode::Assistant) && !self.model.assistant.turns.is_empty();
-        let wanted = if showing { self.model.assistant_agent().map(|agent| agent.id.clone()) } else { None };
+        let wanted = if showing {
+            self.model.assistant_agent().filter(|agent| agent.kind.as_str() != AgentKind::AIDER).map(|agent| agent.id.clone())
+        } else {
+            None
+        };
         if wanted != self.model.assistant.watched.as_ref().map(|watched| watched.agent_id.clone()) {
             self.stop_watching();
             self.model.assistant.watched =
@@ -1507,5 +1515,70 @@ mod tests {
         let summary = agent_summary(&many, "tell claude-35 to add tests", Platform::Linux);
         assert!(summary.lines().nth(1).unwrap().starts_with("- @claude-35 "), "{summary}");
         assert!(summary.ends_with("(11 more running, not listed.)"), "{summary}");
+    }
+
+    #[test]
+    fn aider_task_cards_keep_no_watched_or_saved_messages_while_claude_does() {
+        let mut lantern = lantern(&["aider", "claude"]);
+        lantern.model.panel = Some(PanelMode::Assistant);
+
+        // Aider task: watch_tick does not watch Aider, and even if watched messages exist,
+        // track_tasks never copies them into the saved transcript across save & reopen.
+        let aider_agent =
+            Agent { id: "aider-1".into(), kind: AgentKind::new(AgentKind::AIDER), state: AgentState::Waiting, ..Default::default() };
+        lantern.model.agents = vec![aider_agent];
+        lantern.model.assistant.turns = vec![AssistantTurn {
+            id: 1,
+            question: "Fix tests".into(),
+            task: Some(TaskLink {
+                kind: AgentKind::new(AgentKind::AIDER),
+                prompt: "Fix tests".into(),
+                agent_id: Some("aider-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        lantern.watch_tick();
+        assert!(lantern.model.assistant.watched.is_none(), "Aider task cards do not watch history");
+        lantern.model.assistant.watched = Some(Chat {
+            agent_id: "aider-1".into(),
+            supported: true,
+            messages: vec![ChatMessage { role: crate::model::Role::Agent, text: "Aider reply.".into(), at: None }],
+            ..Default::default()
+        });
+        lantern.track_tasks();
+        assert!(lantern.model.assistant.turns[0].task.as_ref().unwrap().transcript.is_empty());
+        lantern.clear_assistant();
+        let saved_id = lantern.model.assistant.conversations[0].id.clone();
+        lantern.open_conversation(&saved_id);
+        assert!(lantern.model.assistant.turns[0].task.as_ref().unwrap().transcript.is_empty());
+
+        // Claude task: still watches, saves, and reopens its transcript as before.
+        let claude_agent =
+            Agent { id: "claude-1".into(), kind: AgentKind::new("claude"), state: AgentState::Waiting, ..Default::default() };
+        lantern.model.agents = vec![claude_agent];
+        lantern.model.assistant.turns = vec![AssistantTurn {
+            id: 2,
+            question: "Fix tests".into(),
+            task: Some(TaskLink {
+                kind: AgentKind::new("claude"),
+                prompt: "Fix tests".into(),
+                agent_id: Some("claude-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        lantern.watch_tick();
+        assert_eq!(lantern.model.assistant.watched.as_ref().map(|w| w.agent_id.as_str()), Some("claude-1"));
+        lantern.watch_result(&json!({
+            "agentId": "claude-1",
+            "supported": true,
+            "messages": [{"role": "agent", "text": "Claude reply."}]
+        }));
+        assert_eq!(lantern.model.assistant.turns[0].task.as_ref().unwrap().transcript.len(), 1);
+        lantern.clear_assistant();
+        let saved_claude = lantern.model.assistant.conversations[0].id.clone();
+        lantern.open_conversation(&saved_claude);
+        assert_eq!(lantern.model.assistant.turns[0].task.as_ref().unwrap().transcript[0].text, "Claude reply.");
     }
 }
