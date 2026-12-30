@@ -3073,6 +3073,106 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
         let h5 = s_inc.history(&a5[0]).unwrap().unwrap();
         assert_ne!(h5.source, h4.source, "`/reset` after interrupted thinking must change source again");
         assert!(h5.messages.is_empty());
+
+        // B1 (token-limit exhaustion and generic provider error mid-thinking, without Ctrl+C):
+        // Both incremental appends and fresh reads must recover on the next prompt, plain answer,
+        // `/clear`, and `/reset`.
+        for (label, error_notice) in [
+            (
+                "token-limit",
+                concat!(
+                    "> Model deepseek-reasoner has hit a token limit!  \n",
+                    "> Token limits are set by the model provider.  \n",
+                    "> You can try /clear to clear the chat history.  \n",
+                ),
+            ),
+            ("provider-error", "> APIError: upstream provider returned 503 Service Unavailable  \n"),
+        ] {
+            let err_log = dir.join(format!("interrupted-thinking-{label}.md"));
+            let initial = format!(
+                "# aider chat started at {stamp}\n\n\
+                 #### initial task  \n\n\
+                 Initial answer.\n\n\
+                 #### failing turn  \n\n\
+                 <thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n\
+                 Partial reasoning before {label}...\n"
+            );
+            fs::write(&err_log, &initial).unwrap();
+            let proc_e = crate::procs::Proc {
+                pid: if label == "token-limit" { 881 } else { 882 },
+                ppid: Some(1),
+                start_time: now_s,
+                start_ms: now_s * 1000,
+                name: "aider".into(),
+                exe: None,
+                cmd: vec!["aider".into(), "--chat-history-file".into(), err_log.to_string_lossy().into_owned()],
+                cwd: Some(dir.clone()),
+                tty: None,
+            };
+            let mut s_err = scanner::Scanner::new();
+            let e0 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+            assert_eq!(e0[0].state, State::Working, "{label}: partial unclosed thinking must be Working");
+            let src_orig = s_err.history(&e0[0]).unwrap().unwrap().source.unwrap();
+
+            // Append failure notice, then next prompt.
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), error_notice.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), b"\n#### retry prompt  \n")
+                .unwrap();
+            let e1 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+            assert_eq!(e1[0].state, State::Working, "{label}: prompt after failed thinking must show Working");
+            assert!(
+                s_err.history(&e1[0]).unwrap().unwrap().messages.iter().any(|m| m.text == "retry prompt"),
+                "{label}: prompt after failed thinking must appear in history"
+            );
+
+            // Append a plain answer.
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), b"\nRecovered plain answer.\n")
+                .unwrap();
+            let e2 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+            assert_eq!(e2[0].state, State::Waiting, "{label}: plain answer after failed thinking must reach Waiting");
+            assert_eq!(e2[0].last_message.as_deref(), Some("Recovered plain answer."));
+            // Fresh read must match the incremental scanner.
+            let fresh_e2 = aider::parse(&err_log, 606);
+            assert_eq!(fresh_e2.state, Some(State::Waiting));
+            assert_eq!(fresh_e2.last_message.as_deref(), Some("Recovered plain answer."));
+
+            // Another failed thinking turn followed by `/clear` and `/reset`: source must change and
+            // conversation must start empty (so a saved Ask task keeps its own earlier answer).
+            let fail_then_clear = format!(
+                concat!(
+                    "\n#### another fail  \n\n",
+                    "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+                    "Reasoning cut off again...\n",
+                    "{}",
+                    "\n#### /clear  \n> All chat history cleared.  \n",
+                ),
+                error_notice,
+            );
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), fail_then_clear.as_bytes())
+                .unwrap();
+            let e3 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+            let h3 = s_err.history(&e3[0]).unwrap().unwrap();
+            assert_ne!(h3.source.as_deref(), Some(src_orig.as_str()), "{label}: `/clear` after failed thinking must change source");
+            assert!(h3.messages.is_empty(), "{label}: `/clear` must start an empty conversation");
+            assert!(aider::history(&err_log).unwrap().messages.is_empty(), "{label}: fresh read after `/clear` must be empty");
+
+            let fail_then_reset = format!(
+                concat!(
+                    "\n#### fail before reset  \n\n",
+                    "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
+                    "Reasoning cut off before reset...\n",
+                    "{}",
+                    "\n#### /reset  \n> All files dropped and chat history cleared.  \n",
+                ),
+                error_notice,
+            );
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&err_log).unwrap(), fail_then_reset.as_bytes())
+                .unwrap();
+            let e4 = s_err.scan_aider_procs(std::slice::from_ref(&proc_e));
+            let h4 = s_err.history(&e4[0]).unwrap().unwrap();
+            assert_ne!(h4.source, h3.source, "{label}: `/reset` after failed thinking must change source again");
+            assert!(h4.messages.is_empty(), "{label}: `/reset` must start an empty conversation");
+        }
     }
 
     // B4c2: Interrupted thinking containing an ordinary closing tag (`</widget>`) in its own paragraph
@@ -3094,8 +3194,9 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
     assert_eq!(aider::history(&log).unwrap().messages.len(), 1);
 
     // B4e: Record-shaped lines (`>  ` blank blockquote, `> quoted idea  `, and `#### fake prompt  `)
-    // inside default streamed reasoning must NOT split the block, end reasoning early, or leak thinking.
-    let reasoning_with_records = concat!(
+    // inside default streamed reasoning must NOT split the block, end reasoning early, or leak thinking
+    // — including when an earlier partial read ends before the genuine closer arrives.
+    let reasoning_prefix = concat!(
         "# aider chat started at 2026-12-25 10:00:00\n\n",
         "#### design api  \n\n",
         "<thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
@@ -3103,11 +3204,17 @@ fn aider_interrupted_fence_restart_and_streamed_reasoning() {
         ">  \n\n",
         "> quoted idea  \n\n",
         "#### fake prompt  \n\n",
-        "More reasoning before closer.\n\n",
-        "</thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\n",
-        "Clean final answer.\n",
+        "More reasoning before closer.\n",
     );
-    fs::write(&log, reasoning_with_records).unwrap();
+    let reasoning_closer = "\n</thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b>\n\nClean final answer.\n";
+    fs::write(&log, reasoning_prefix).unwrap();
+    let mut partial_idx = aider::AiderLogIndex::new();
+    let st_partial = aider::parse_meta_indexed(&mut partial_idx, &log, 619).unwrap().status;
+    assert_eq!(st_partial.state, Some(State::Working), "partial thinking before closer must stay Working");
+    std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&log).unwrap(), reasoning_closer.as_bytes()).unwrap();
+    let st_done = aider::parse_meta_indexed(&mut partial_idx, &log, 620).unwrap().status;
+    assert_eq!(st_done.state, Some(State::Waiting));
+    assert_eq!(st_done.last_message.as_deref(), Some("Clean final answer."));
     let st = aider::parse(&log, 620);
     assert_eq!(st.state, Some(State::Waiting));
     assert_eq!(st.last_message.as_deref(), Some("Clean final answer."));
@@ -3227,6 +3334,63 @@ fn aider_incremental_reads_tz_dst_and_clear_stability() {
     let new_src = scan_rep.history(&r3_new_pid[0]).unwrap().unwrap().source.unwrap();
     assert_ne!(new_src, orig_src, "replacement file at offset 0 must have a distinct History::source");
 
+    // B2: Same-scanner IN-PLACE rewrite (equal length AND slightly longer) with a different valid
+    // session timestamp at offset 0 and changed mtime must invalidate the live owner instead of
+    // publishing the replacement answer under the saved source/message IDs.
+    let bump_mtime = |path: &std::path::Path, delta_secs: u64| {
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let next_t = std::time::SystemTime::now() + std::time::Duration::from_secs(delta_secs);
+        f.set_modified(next_t).unwrap();
+    };
+    for (label, replacement_answer, pid) in [("equal-length", "Bravo.", 905u32), ("slightly-longer", "Bravo longer.", 906u32)] {
+        let ip_log = dir.join(format!("inplace-{label}.md"));
+        let t_a = now_secs.saturating_sub(2);
+        let t_b = now_secs.saturating_sub(1);
+        fs::write(&ip_log, format!("# aider chat started at {}\n\n#### mine  \n\nAlpha.\n", fmt_local(t_a))).unwrap();
+        let proc_ip = mk_proc(pid, t_a, &ip_log);
+        let mut scan_ip = scanner::Scanner::new();
+        let s0 = scan_ip.scan_aider_procs(std::slice::from_ref(&proc_ip));
+        assert_eq!(s0[0].last_message.as_deref(), Some("Alpha."));
+        let h0 = scan_ip.history(&s0[0]).unwrap().unwrap();
+        let saved_src = h0.source.clone().unwrap();
+        let saved_ids: Vec<Option<String>> = h0.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(saved_ids.len(), 2);
+        assert!(saved_ids.iter().all(Option::is_some));
+
+        // Rewrite the exact same file in place (same inode/file_id, same header offset 0, new mtime).
+        fs::write(&ip_log, format!("# aider chat started at {}\n\n#### mine  \n\n{replacement_answer}\n", fmt_local(t_b))).unwrap();
+        bump_mtime(&ip_log, 2);
+
+        let s1 = scan_ip.scan_aider_procs(std::slice::from_ref(&proc_ip));
+        assert_eq!(s1[0].session_match, crate::model::SessionMatch::Ambiguous, "{label} in-place rewrite must invalidate the live owner");
+        assert_ne!(s1[0].last_message.as_deref(), Some(replacement_answer));
+        if let Some(Ok(h1)) = scan_ip.history(&s1[0]) {
+            assert_ne!(h1.source.as_deref(), Some(saved_src.as_str()), "{label} rewrite must not return under saved source");
+        }
+    }
+
+    // B2: Removing the log for one scan and recreating it with another run's header while the
+    // original PID stays live must NOT allow the original process to inherit the new run.
+    let vanish_log = dir.join("vanish-and-recreate.md");
+    let t_v1 = now_secs.saturating_sub(2);
+    let t_v2 = now_secs.saturating_sub(1);
+    fs::write(&vanish_log, format!("# aider chat started at {}\n\n#### orig  \n\nOriginal.\n", fmt_local(t_v1))).unwrap();
+    let proc_v = mk_proc(907, t_v1, &vanish_log);
+    let mut scan_v = scanner::Scanner::new();
+    let v0 = scan_v.scan_aider_procs(std::slice::from_ref(&proc_v));
+    assert_eq!(v0[0].last_message.as_deref(), Some("Original."));
+    fs::remove_file(&vanish_log).unwrap();
+    let v1 = scan_v.scan_aider_procs(std::slice::from_ref(&proc_v));
+    assert_eq!(v1[0].state, State::Idle);
+    fs::write(&vanish_log, format!("# aider chat started at {}\n\n#### other  \n\nOther run.\n", fmt_local(t_v2))).unwrap();
+    let v2 = scan_v.scan_aider_procs(std::slice::from_ref(&proc_v));
+    assert_eq!(
+        v2[0].session_match,
+        crate::model::SessionMatch::Ambiguous,
+        "temporary file removal must not let a live process inherit a recreated run"
+    );
+    assert_ne!(v2[0].last_message.as_deref(), Some("Other run."));
+
     // B2: Empty file followed by first complete header, and a header split across two writes.
     let split_log = dir.join("empty-and-split.md");
     fs::write(&split_log, "").unwrap();
@@ -3259,6 +3423,19 @@ fn aider_incremental_reads_tz_dst_and_clear_stability() {
         "bounded window read must stop at verified sync length and never leak post-sync appends"
     );
     assert_eq!(h_race.chat.messages.last().map(|m| m.text.as_str()), Some("My answer."));
+
+    // B2: In-place rewrite between `sync()` and bounded window reading must withhold the read (`None`).
+    let rewrite_race = dir.join("race-sync-rewrite.md");
+    fs::write(&rewrite_race, format!("# aider chat started at {}\n\n#### mine  \n\nAlpha.\n", fmt_local(now_secs.saturating_sub(2))))
+        .unwrap();
+    let mut idx_rw = aider::AiderLogIndex::new();
+    assert!(idx_rw.sync(&rewrite_race));
+    fs::write(&rewrite_race, format!("# aider chat started at {}\n\n#### mine  \n\nBravo.\n", fmt_local(now_secs.saturating_sub(1))))
+        .unwrap();
+    assert!(
+        aider::history_after_sync(&mut idx_rw, &rewrite_race).is_none(),
+        "in-place rewrite between sync() and window read must withhold uncertain history"
+    );
 
     // B2a: Short-gap one-off case — A starts at T, header at T+1, one-off at T+10, fresh scanner at T+12.
     let short_gap_log = dir.join("short-gap.md");

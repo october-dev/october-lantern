@@ -1404,10 +1404,20 @@ pub mod aider {
     }
 
     #[derive(Clone, Copy)]
+    struct ReasoningState {
+        closer: ReasoningCloser,
+        /// True when the thinking block was preceded by a Ctrl+C cancellation notice (`> ^C again to exit  `).
+        interrupted: bool,
+        /// True once a blank-line-preceded non-blank Aider tool notice (`> …`) has been seen inside this
+        /// thinking block (e.g. token-limit exhaustion or a provider error mid-reply).
+        saw_notice: bool,
+    }
+
+    #[derive(Clone, Copy)]
     struct Checkpoint {
         offset: u64,
         fence: Option<(char, usize)>,
-        reasoning: Option<(ReasoningCloser, bool)>,
+        reasoning: Option<ReasoningState>,
         architect: bool,
         at_reply_start: bool,
         after_cancel: bool,
@@ -1415,18 +1425,22 @@ pub mod aider {
 
     /// Incremental boundary and parsing-state index for one `.aider.chat.history.md` file.
     ///
-    /// **Cost:**
-    /// - Cold read (first sight, file replacement, or truncation): streams `0..len` in 256 KiB
-    ///   chunks once (`O(file_len)` bytes read, `O(1)` working buffer), emitting a checkpoint every
-    ///   256 KiB.
+    /// **Cost (normal append-only logs):**
+    /// - Cold read (first sight, file replacement, truncation, or in-place rewrite): streams
+    ///   `0..len` in 256 KiB chunks once (`O(file_len)` bytes read; working buffer is 256 KiB plus
+    ///   any single unterminated line), emitting a checkpoint roughly every 256 KiB at line
+    ///   boundaries.
     /// - Subsequent unchanged scan (`file_id`, `len`, `mtime` match): `0` bytes read (`O(1)` stat).
-    /// - Subsequent append (`new_len > cursor`, same `file_id`): seeks to `cursor` and streams only
-    ///   `cursor..new_len` (`O(appended_bytes)`), carrying any incomplete trailing line without a
-    ///   terminating `\n` into the next sync.
-    /// - State recovery (`state_at`) when a read window starts after the last boundary: reads at
-    ///   most 256 KiB from the nearest checkpoint `<= window_start`, bounded to `cursor`.
+    /// - Subsequent append (`new_len >= cursor`, same `file_id`, changed `len`/`mtime`): verifies
+    ///   `<= 1 KiB` of stored prefix/header/boundary/tail samples to detect in-place rewrites, then
+    ///   seeks to `cursor` and streams only `cursor..new_len` (`O(appended_bytes)`), carrying any
+    ///   incomplete trailing line without a terminating `\n` into the next sync.
+    /// - State recovery (`state_at`) when a read window starts after the last boundary: normally
+    ///   reads at most ~256 KiB from the nearest checkpoint `<= window_start`, bounded to `cursor`
+    ///   (a span can exceed 256 KiB if a single line is longer or pending checkpoints inside a
+    ///   rejected fenced-example candidate were discarded).
     /// - Visible message window (`read_window_for_index`): reads at most 512 KiB (status) or 3 MiB
-    ///   (history), bounded strictly to the verified `(file_id, cursor)` snapshot from `sync`.
+    ///   (history), bounded strictly to the verified `(file_id, cursor, samples)` snapshot from `sync`.
     #[derive(Default)]
     pub struct AiderLogIndex {
         file_id: Option<u64>,
@@ -1439,7 +1453,7 @@ pub mod aider {
         window_bytes_read: u64,
         code_fence: Option<(char, usize)>,
         inner_fence: Option<(char, usize)>,
-        in_reasoning: Option<(ReasoningCloser, bool)>,
+        in_reasoning: Option<ReasoningState>,
         prev_blank: bool,
         at_reply_start: bool,
         after_cancel: bool,
@@ -1450,11 +1464,16 @@ pub mod aider {
         in_architect: bool,
         architect_at_boundary: bool,
         checkpoints: Vec<Checkpoint>,
+        head_sample: Vec<u8>,
+        header_sample: Option<(u64, Vec<u8>)>,
+        boundary_sample: Option<(u64, Vec<u8>)>,
+        tail_sample: Option<(u64, Vec<u8>)>,
     }
 
     impl AiderLogIndex {
         const CHECKPOINT_STEP: u64 = 256 * 1024;
         const CHUNK_BYTES: usize = 256 * 1024;
+        const SAMPLE_BYTES: usize = 256;
 
         #[cfg(test)]
         pub fn new() -> Self {
@@ -1477,6 +1496,64 @@ pub mod aider {
             self.in_architect = false;
             self.architect_at_boundary = false;
             self.checkpoints.clear();
+            self.head_sample.clear();
+            self.header_sample = None;
+            self.boundary_sample = None;
+            self.tail_sample = None;
+        }
+
+        fn read_sample(f: &mut fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
+            if len == 0 {
+                return Some(Vec::new());
+            }
+            f.seek(SeekFrom::Start(offset)).ok()?;
+            let mut buf = vec![0u8; len];
+            f.read_exact(&mut buf).ok()?;
+            Some(buf)
+        }
+
+        fn verify_samples(&self, f: &mut fs::File) -> bool {
+            if !self.head_sample.is_empty()
+                && Self::read_sample(f, 0, self.head_sample.len()).as_deref() != Some(self.head_sample.as_slice())
+            {
+                return false;
+            }
+            if let Some((off, ref expected)) = self.header_sample
+                && Self::read_sample(f, off, expected.len()).as_deref() != Some(expected.as_slice())
+            {
+                return false;
+            }
+            if let Some((off, ref expected)) = self.boundary_sample
+                && Self::read_sample(f, off, expected.len()).as_deref() != Some(expected.as_slice())
+            {
+                return false;
+            }
+            if let Some((off, ref expected)) = self.tail_sample
+                && Self::read_sample(f, off, expected.len()).as_deref() != Some(expected.as_slice())
+            {
+                return false;
+            }
+            true
+        }
+
+        fn capture_samples(&mut self, f: &mut fs::File) {
+            let head_len = (self.cursor as usize).min(Self::SAMPLE_BYTES);
+            self.head_sample = Self::read_sample(f, 0, head_len).unwrap_or_default();
+            self.header_sample = self.latest_header().and_then(|(off, _)| {
+                let len = (self.cursor.saturating_sub(off) as usize).min(Self::SAMPLE_BYTES);
+                Self::read_sample(f, off, len).map(|b| (off, b))
+            });
+            self.boundary_sample = self.boundary_offset().and_then(|off| {
+                let len = (self.cursor.saturating_sub(off) as usize).min(Self::SAMPLE_BYTES);
+                Self::read_sample(f, off, len).map(|b| (off, b))
+            });
+            self.tail_sample = if self.cursor > 0 {
+                let off = self.cursor.saturating_sub(Self::SAMPLE_BYTES as u64);
+                let len = (self.cursor - off) as usize;
+                Self::read_sample(f, off, len).map(|b| (off, b))
+            } else {
+                None
+            };
         }
 
         pub fn file_id(&self) -> Option<u64> {
@@ -1543,11 +1620,11 @@ pub mod aider {
             if self.file_id == Some(fid) && self.len == new_len && self.mtime == new_mtime {
                 return true;
             }
-            if self.file_id != Some(fid) || new_len < self.cursor {
+            if self.file_id != Some(fid) || new_len < self.cursor || (self.cursor > 0 && !self.verify_samples(&mut f)) {
                 self.reset();
                 self.file_id = Some(fid);
             }
-            if self.cursor > 0 && f.seek(SeekFrom::Start(self.cursor)).is_err() {
+            if f.seek(SeekFrom::Start(self.cursor)).is_err() {
                 self.reset();
                 if f.seek(SeekFrom::Start(0)).is_err() {
                     return false;
@@ -1595,6 +1672,7 @@ pub mod aider {
             // fragment without `\n` is re-read on the next append so split headers are never missed.
             self.cursor = line_start_off;
             self.commit_fenced_candidates();
+            self.capture_samples(&mut f);
             self.len = new_len;
             self.mtime = new_mtime;
             true
@@ -1638,19 +1716,21 @@ pub mod aider {
                 self.maybe_checkpoint(line_off);
                 let trimmed = line.trim_start();
 
-                if let Some((closer, interrupted)) = self.in_reasoning {
-                    if is_header_line(line).is_some()
-                        || is_explicit_ctrl_c_line(line)
-                        || (interrupted && self.prev_blank && is_aider_prompt_line(line))
-                    {
+                if let Some(mut rs) = self.in_reasoning {
+                    let after = lines[idx + 1..].iter().map(|&(_, l)| l);
+                    if should_exit_reasoning(rs, self.prev_blank, line, after) {
                         self.in_reasoning = None;
-                    } else if find_reasoning_close(line, closer).is_some() {
+                    } else if find_reasoning_close(line, rs.closer).is_some() {
                         self.in_reasoning = None;
                         self.at_reply_start = false;
                         self.after_cancel = false;
                         self.prev_blank = false;
                         continue;
                     } else {
+                        if is_failure_notice(line) {
+                            rs.saw_notice = true;
+                            self.in_reasoning = Some(rs);
+                        }
                         self.prev_blank = line.trim().is_empty();
                         continue;
                     }
@@ -1757,7 +1837,7 @@ pub mod aider {
                     let interrupted = self.after_cancel;
                     self.after_cancel = false;
                     if find_reasoning_close(rest, closer).is_none() {
-                        self.in_reasoning = Some((closer, interrupted));
+                        self.in_reasoning = Some(ReasoningState { closer, interrupted, saw_notice: false });
                     } else {
                         self.at_reply_start = false;
                     }
@@ -1788,7 +1868,7 @@ pub mod aider {
             }
             let mut f = fs::File::open(path).ok()?;
             let meta = f.metadata().ok()?;
-            if crate::platform::file_id(&meta) != expected_fid || meta.len() < target_offset {
+            if crate::platform::file_id(&meta) != expected_fid || meta.len() < target_offset || !self.verify_samples(&mut f) {
                 return None;
             }
             f.seek(SeekFrom::Start(cp.offset)).ok()?;
@@ -1797,23 +1877,24 @@ pub mod aider {
             f.read_exact(&mut buf).ok()?;
             self.state_bytes_read += to_read as u64;
             let text = String::from_utf8_lossy(&buf);
+            let lines: Vec<&str> = text.split('\n').map(|s| s.strip_suffix('\r').unwrap_or(s)).collect();
             let mut prev_blank = true;
-            for segment in text.split('\n') {
-                let line = segment.strip_suffix('\r').unwrap_or(segment);
+            for (idx, &line) in lines.iter().enumerate() {
                 let trimmed = line.trim_start();
-                if let Some((closer, interrupted)) = cp.reasoning {
-                    if is_header_line(line).is_some()
-                        || is_explicit_ctrl_c_line(line)
-                        || (interrupted && prev_blank && is_aider_prompt_line(line))
-                    {
+                if let Some(mut rs) = cp.reasoning {
+                    if should_exit_reasoning(rs, prev_blank, line, lines[idx + 1..].iter().copied()) {
                         cp.reasoning = None;
-                    } else if find_reasoning_close(line, closer).is_some() {
+                    } else if find_reasoning_close(line, rs.closer).is_some() {
                         cp.reasoning = None;
                         cp.at_reply_start = false;
                         cp.after_cancel = false;
                         prev_blank = false;
                         continue;
                     } else {
+                        if is_failure_notice(line) {
+                            rs.saw_notice = true;
+                            cp.reasoning = Some(rs);
+                        }
                         prev_blank = line.trim().is_empty();
                         continue;
                     }
@@ -1866,7 +1947,7 @@ pub mod aider {
                     let interrupted = cp.after_cancel;
                     cp.after_cancel = false;
                     if find_reasoning_close(rest, closer).is_none() {
-                        cp.reasoning = Some((closer, interrupted));
+                        cp.reasoning = Some(ReasoningState { closer, interrupted, saw_notice: false });
                     } else {
                         cp.at_reply_start = false;
                     }
@@ -1888,9 +1969,11 @@ pub mod aider {
     }
 
     /// Reads `path` starting at `start_offset` up to strictly `end_offset` (verified `index.cursor`),
-    /// confirming `file_id` matches `expected_fid` so an append or replacement between `sync` and
-    /// window reading can never leak unverified bytes. Returns `(actual_offset, text, bytes_read)`.
+    /// confirming `file_id` and stored byte samples match `index` so an append, replacement, or
+    /// in-place rewrite between `sync` and window reading can never leak unverified bytes.
+    /// Returns `(actual_offset, text, bytes_read)`.
     fn read_from_bounded(
+        index: &AiderLogIndex,
         path: &Path,
         expected_fid: u64,
         start_offset: u64,
@@ -1899,7 +1982,7 @@ pub mod aider {
     ) -> Option<(u64, String, u64)> {
         let mut f = fs::File::open(path).ok()?;
         let meta = f.metadata().ok()?;
-        if crate::platform::file_id(&meta) != expected_fid || meta.len() < end_offset {
+        if crate::platform::file_id(&meta) != expected_fid || meta.len() < end_offset || !index.verify_samples(&mut f) {
             return None;
         }
         let mut base = start_offset.min(end_offset);
@@ -1992,6 +2075,103 @@ pub mod aider {
         line.strip_prefix("> ").is_some_and(|rest| rest.ends_with("  ") && rest.trim() == "^C again to exit")
     }
 
+    /// True for `#### /clear  ` or `#### /reset  `.
+    fn is_clear_command_line(line: &str) -> bool {
+        line.strip_prefix("#### ").and_then(|s| s.strip_suffix("  ")).map(str::trim).is_some_and(|cmd| cmd == "/clear" || cmd == "/reset")
+    }
+
+    /// True when `line` is an Aider tool notice (`> <text>  `) recording a terminated request:
+    /// cancellation, token-limit exhaustion (`show_exhausted_error`), or a provider/API/network
+    /// error. Excludes ordinary Markdown blockquotes (like `>  ` or `> quoted idea  `) so a partial
+    /// read of a normal thinking reply stays `Working` until its closer arrives.
+    fn is_failure_notice(line: &str) -> bool {
+        let Some(rest) = line.strip_prefix("> ") else { return false };
+        if !rest.ends_with("  ") {
+            return false;
+        }
+        let body = rest.trim();
+        if body.is_empty() {
+            return false;
+        }
+        let lower = body.to_ascii_lowercase();
+        is_cancel_notice(body)
+            || lower.contains("error")
+            || lower.contains("exception")
+            || lower.contains("token limit")
+            || lower.contains("rate limit")
+            || lower.contains("context length")
+            || lower.contains("context window")
+            || lower.contains("exhausted")
+            || lower.contains("failed")
+            || lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("unavailable")
+            || lower.contains("overloaded")
+            || lower.contains("quota")
+            || lower.contains("retrying in ")
+            || lower.contains("giving up")
+            || lower.contains("unable to ")
+            || lower.contains("connection ")
+            || lower.contains("bad gateway")
+            || lower.contains("bad request")
+            || lower.contains("unauthorized")
+            || lower.contains("forbidden")
+            || lower.contains("internal server")
+            || lower.contains("too many requests")
+            || lower.contains("status code")
+            || lower.contains("traceback")
+    }
+
+    /// True when an unclosed reasoning block should exit before `line` across all three Aider
+    /// termination paths (Ctrl+C, token-limit exhaustion, and provider errors mid-reply), without
+    /// breaking completed reasoning containing quoted notices or apparent `#### ` prompts.
+    fn should_exit_reasoning<'a, I: Iterator<Item = &'a str>>(state: ReasoningState, prev_blank: bool, line: &str, lines_after: I) -> bool {
+        if is_header_line(line).is_some() || is_explicit_ctrl_c_line(line) {
+            return true;
+        }
+        if !prev_blank || !is_aider_prompt_line(line) {
+            return false;
+        }
+        if state.interrupted {
+            return true;
+        }
+        let iter = lines_after.peekable();
+        if is_clear_command_line(line) {
+            let mut look = iter;
+            if let Some(first_non_blank) = look.find(|l| !l.trim().is_empty())
+                && first_non_blank.starts_with("> ")
+                && first_non_blank.ends_with("  ")
+                && is_clear_notice(first_non_blank.strip_prefix("> ").unwrap_or("").trim())
+            {
+                return true;
+            }
+            return false;
+        }
+        if !state.saw_notice {
+            return false;
+        }
+        let mut prev_clear_cmd = false;
+        for next in iter {
+            if is_header_line(next).is_some() || enter_reasoning(next).is_some() {
+                return true;
+            }
+            if prev_clear_cmd
+                && next.starts_with("> ")
+                && next.ends_with("  ")
+                && is_clear_notice(next.strip_prefix("> ").unwrap_or("").trim())
+            {
+                return true;
+            }
+            if find_reasoning_close(next, state.closer).is_some() {
+                return false;
+            }
+            if !next.trim().is_empty() {
+                prev_clear_cmd = is_clear_command_line(next);
+            }
+        }
+        true
+    }
+
     /// True when a `> ` notice line ending in `"  "` actually terminates the notice rather than
     /// being a `ljust`-padded line inside a multi-line confirmation subject (like padded shell
     /// commands `> pwd     \nnpm test  `).
@@ -2076,7 +2256,7 @@ pub mod aider {
         // with no blank line between them are all recognized as notices.
         let mut after_notice = false;
         let mut code_fence: Option<(char, usize)> = initial.fence;
-        let mut in_reasoning: Option<(ReasoningCloser, bool)> = initial.reasoning;
+        let mut in_reasoning: Option<ReasoningState> = initial.reasoning;
         // True right after a Ctrl+C cancellation notice and before the next prompt or reply text, so
         // a reasoning section starting there is known to be interrupted (Aider wrote no closer).
         let mut after_cancel = initial.after_cancel;
@@ -2132,10 +2312,10 @@ pub mod aider {
             // Strip Aider's streamed/inline reasoning spans BEFORE interpreting any enclosed lines
             // as notices (`> …  `) or user prompts (`#### …  `), so thinking text can never leak
             // into status, history, or architect handoffs.
-            if let Some((closer, interrupted)) = in_reasoning {
-                if is_explicit_ctrl_c_line(line) || (interrupted && prev_blank && is_aider_prompt_line(line)) {
+            if let Some(mut rs) = in_reasoning {
+                if should_exit_reasoning(rs, prev_blank, line, raw_lines[idx + 1..].iter().map(|&(_, l)| l)) {
                     in_reasoning = None;
-                } else if let Some(after) = find_reasoning_close(line, closer) {
+                } else if let Some(after) = find_reasoning_close(line, rs.closer) {
                     in_reasoning = None;
                     after_cancel = false;
                     let after = after.trim();
@@ -2154,6 +2334,10 @@ pub mod aider {
                     after_notice = false;
                     continue;
                 } else {
+                    if is_failure_notice(line) {
+                        rs.saw_notice = true;
+                        in_reasoning = Some(rs);
+                    }
                     prev_blank = line.trim().is_empty();
                     continue;
                 }
@@ -2220,7 +2404,7 @@ pub mod aider {
                         prev_blank = true;
                     }
                 } else {
-                    in_reasoning = Some((closer, interrupted));
+                    in_reasoning = Some(ReasoningState { closer, interrupted, saw_notice: false });
                     prev_blank = false;
                 }
                 after_notice = false;
@@ -2295,7 +2479,7 @@ pub mod aider {
         if let Some(b) = boundary
             && b >= window_start
         {
-            let (raw_off, raw_text, n) = read_from_bounded(path, fid, b, verified_len, false)?;
+            let (raw_off, raw_text, n) = read_from_bounded(index, path, fid, b, verified_len, false)?;
             index.window_bytes_read += n;
             let (body_offset, body) = match raw_text.find('\n') {
                 Some(nl) => (raw_off + (nl + 1) as u64, &raw_text[nl + 1..]),
@@ -2311,7 +2495,7 @@ pub mod aider {
             };
             return Some(parse_blocks(body_offset, Some(b), true, init, body));
         }
-        let (actual_off, text, n) = read_from_bounded(path, fid, window_start, verified_len, window_start > 0)?;
+        let (actual_off, text, n) = read_from_bounded(index, path, fid, window_start, verified_len, window_start > 0)?;
         index.window_bytes_read += n;
         let whole = boundary.is_none() && actual_off == 0;
         let cp = if actual_off > 0 {

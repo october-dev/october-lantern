@@ -889,8 +889,10 @@ impl Scanner {
                     None => {
                         self.aider_paths.remove(&p.pid);
                         self.aider_since.remove(&p.pid);
-                        self.aider_owners.remove(&p.pid);
                         self.aider_boundaries.remove(&p.pid);
+                        // Keep `aider_owners` while `p.pid` is still live so a temporary removal
+                        // followed by recreating the log with another run's header cannot let the
+                        // original process inherit the new run.
                         (Some(idle()), SessionMatch::None)
                     }
                 }
