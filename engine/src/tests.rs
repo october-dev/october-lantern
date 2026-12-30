@@ -3434,13 +3434,15 @@ fn aider_incremental_reads_tz_dst_and_clear_stability() {
     // B2: Same-scanner replacement with a different conversation at the SAME header offset 0:
     // the previously live PID is invalidated (contested), and a new PID gets a distinct source.
     let rep_log = dir.join("replace-same-scanner.md");
-    fs::write(&rep_log, format!("# aider chat started at {}\n\n#### orig  \n\nOrig.\n", fmt_local(now_secs))).unwrap();
-    let proc_orig = mk_proc(902, now_secs, &rep_log);
+    let t_orig = now_secs.saturating_sub(1);
+    fs::write(&rep_log, format!("# aider chat started at {}\n\n#### orig  \n\nOrig.\n", fmt_local(t_orig))).unwrap();
+    let proc_orig = mk_proc(902, t_orig, &rep_log);
     let mut scan_rep = scanner::Scanner::new();
     let r1 = scan_rep.scan_aider_procs(std::slice::from_ref(&proc_orig));
     assert_eq!(r1[0].last_message.as_deref(), Some("Orig."));
     let orig_src = scan_rep.history(&r1[0]).unwrap().unwrap().source.unwrap();
-    // Replace file via atomic rename (guaranteed new inode/file_id, first header still at offset 0).
+    // Replace file via atomic rename (new inode on Unix; distinct header timestamp even if Windows
+    // NTFS creation_time falls in the same timer tick, first header still at offset 0).
     let rep_tmp = dir.join("replace-same-scanner.new");
     fs::write(&rep_tmp, format!("# aider chat started at {}\n\n#### replaced  \n\nReplaced.\n", fmt_local(now_secs))).unwrap();
     fs::rename(&rep_tmp, &rep_log).unwrap();
