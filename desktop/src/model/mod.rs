@@ -28,6 +28,7 @@ impl AgentKind {
     pub const OCTOBER: &str = "october";
     pub const CLAUDE: &str = "claude";
     pub const CODEX: &str = "codex";
+    pub const COPILOT: &str = "copilot";
     pub const GROK: &str = "grok";
     pub const GOOSE: &str = "goose";
     pub const AIDER: &str = "aider";
@@ -264,12 +265,12 @@ impl Agent {
     pub fn is_live(&self) -> bool {
         self.live.unwrap_or(true)
     }
-    /// Whether Stop is offered: it sends Escape, which Grok, Goose and Aider don't take as cancel
-    /// (they stop a turn on Ctrl+C), so Lantern never offers Stop for them — and never says it
-    /// stopped one. Both the button and the action read this.
+    /// Whether Stop is offered: it sends Escape, which Grok, Goose, Aider and Copilot do not take
+    /// as cancel (all stop a turn on Ctrl+C), so Lantern never offers Stop for them — and never
+    /// says it stopped one. Both the button and the action read this.
     pub fn stoppable(&self) -> bool {
         let kind = self.kind.as_str();
-        kind != AgentKind::GROK && kind != AgentKind::GOOSE && kind != AgentKind::AIDER
+        kind != AgentKind::GROK && kind != AgentKind::GOOSE && kind != AgentKind::AIDER && kind != AgentKind::COPILOT
     }
     pub fn session_ambiguous(&self) -> bool {
         self.session_match.as_deref() == Some("ambiguous")
@@ -943,6 +944,8 @@ pub struct SystemState {
     pub notifications_allowed: Option<bool>,
     pub update: Option<UpdateInfo>,
     pub checking_updates: bool,
+    /// Installed under a Linux package-managed directory (AUR, `.deb`): in-app updates are disabled and uninstall leaves removing the app itself to the package manager.
+    pub package_managed: bool,
     pub version: String,
     pub uninstall: Uninstall,
     /// Send Logs: the last report's outcome.

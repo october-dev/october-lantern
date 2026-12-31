@@ -17,6 +17,7 @@ struct AgentKind: RawRepresentable, Codable, Hashable {
     static let october = AgentKind(rawValue: "october")
     static let claude = AgentKind(rawValue: "claude")
     static let codex = AgentKind(rawValue: "codex")
+    static let copilot = AgentKind(rawValue: "copilot")
     static let grok = AgentKind(rawValue: "grok")
     static let goose = AgentKind(rawValue: "goose")
     static let aider = AgentKind(rawValue: "aider")
@@ -170,10 +171,10 @@ struct Agent: Codable, Identifiable, Hashable {
 
     var isLive: Bool { live ?? true }
 
-    /// Whether Stop is offered: it sends Escape, which Grok, Goose and Aider don't take as cancel
-    /// (they stop a turn on Ctrl+C), so Lantern never offers Stop for them — and never says it
-    /// stopped one. Both the button and the action read this.
-    var stoppable: Bool { kind != .grok && kind != .goose && kind != .aider }
+    /// Whether Stop is offered: it sends Escape, which Grok, Goose, Aider and Copilot do not take
+    /// as cancel (all stop a turn on Ctrl+C), so Lantern never offers Stop for them — and never
+    /// says it stopped one. Both the button and the action read this.
+    var stoppable: Bool { kind != .grok && kind != .goose && kind != .aider && kind != .copilot }
 
     /// Lantern can't tell which conversation belongs to this process.
     var sessionAmbiguous: Bool { sessionMatch == "ambiguous" }

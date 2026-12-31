@@ -362,6 +362,13 @@ pub fn remove_app(installed: Option<&Path>) -> std::result::Result<(), String> {
     folders.dedup();
     let mut problems = Vec::new();
     for folder in folders {
+        if super::package_managed_dir(&folder) {
+            problems.push(format!(
+                "{} is managed by your package manager. Remove October Lantern with your package manager.",
+                folder.display()
+            ));
+            continue;
+        }
         if !super::installed_bundle(&folder) {
             problems.push(format!("{} isn't an installed Lantern (a development build?), so it was left in place.", folder.display()));
             continue;
