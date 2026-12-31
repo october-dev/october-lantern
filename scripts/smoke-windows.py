@@ -39,8 +39,13 @@ fs.writeFileSync(path.join(dir, '00000000-0000-4000-8000-000000000001.jsonl'),
   lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
 const out = process.env.LANTERN_SMOKE_OUT;
 if (out && process.cwd().endsWith('project')) {
-  fs.writeFileSync(path.join(out, 'args.json'), JSON.stringify(process.argv.slice(2)));
-  process.stdin.on('data', (d) => fs.writeFileSync(path.join(out, 'reply.txt'), d));
+  // Renamed into place: the checks below poll these files and must never read one half-written.
+  const put = (name, data) => {
+    fs.writeFileSync(path.join(out, name + '.tmp'), data);
+    fs.renameSync(path.join(out, name + '.tmp'), path.join(out, name));
+  };
+  put('args.json', JSON.stringify(process.argv.slice(2)));
+  process.stdin.on('data', (d) => put('reply.txt', d));
 } else if (out) {
   // An agent in a console of its own, reading raw keys like Claude Code's and Codex's TUIs:
   // what Lantern types arrives as console input, each chunk logged with its time.

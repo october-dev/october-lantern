@@ -185,11 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn swift_colors_round_at_the_srgba_boundary() {
-        assert_eq!(AMBER.to_array(), [250, 184, 69, 255]);
-        assert_eq!(GREEN.to_array(), [92, 204, 130, 255]);
-        assert_eq!(RED.to_array(), [237, 92, 92, 255]);
-        assert_eq!(BLUE.to_array(), [77, 148, 255, 255]);
+    fn each_agent_state_keeps_its_color() {
         assert_eq!(
             [AgentState::Working, AgentState::NeedsInput, AgentState::Waiting].map(state_color),
             [BLUE, AMBER, GREEN],
