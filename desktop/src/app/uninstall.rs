@@ -32,8 +32,13 @@ impl Lantern {
         }
     }
 
-    /// The last step (also "Move App to Trash Anyway"): remove the app, then quit.
+    /// The last step (also "Move App to Trash Anyway", or "Quit" for package installs): remove the
+    /// app for ordinary installs, then quit.
     pub(super) fn remove_app(&mut self) {
+        if self.model.system.package_managed {
+            self.windows.quit();
+            return;
+        }
         match crate::os::remove_app(self.installed.as_deref()) {
             Ok(()) => self.windows.quit(),
             Err(message) => self.model.system.uninstall = Uninstall::AppFailed { message },
@@ -55,6 +60,9 @@ impl Lantern {
     /// update runs from Lantern's data folder.
     pub(super) fn note_install_folder(&mut self) {
         let Some(folder) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) else { return };
+        if crate::os::package_managed_dir(&folder) {
+            return;
+        }
         if crate::os::installed_bundle(&folder) && !folder.starts_with(crate::settings::data_dir()) {
             let folder = folder.to_string_lossy().into_owned();
             if self.model.prefs.bundle.as_deref() != Some(&folder) {
@@ -103,5 +111,38 @@ mod tests {
         assert_eq!(lantern.model.system.uninstall, Uninstall::Removing);
         lantern.dismiss_uninstall();
         assert_eq!(lantern.model.system.uninstall, Uninstall::Removing, "can't dismiss while removing");
+    }
+
+    #[test]
+    fn package_managed_cleanup_quits_without_trashing_and_preserves_partial_failures() {
+        let mut clean = lantern();
+        clean.model.system.package_managed = true;
+        clean.model.system.uninstall = Uninstall::Removing;
+        clean.uninstalled(Vec::new());
+        assert!(clean.windows.quitting(), "clean package uninstall quits without calling OS app removal");
+        assert!(!matches!(clean.model.system.uninstall, Uninstall::AppFailed { .. }));
+
+        let mut partial = lantern();
+        partial.model.system.package_managed = true;
+        partial.model.system.uninstall = Uninstall::Removing;
+        partial.uninstalled(vec!["Removing your AI key failed.".into()]);
+        assert_eq!(partial.model.system.uninstall, Uninstall::Partial { failures: vec!["Removing your AI key failed.".into()] });
+        assert!(!partial.windows.quitting(), "partial cleanup waits for Keep Using Lantern or Quit");
+        partial.remove_app();
+        assert!(partial.windows.quitting(), "choosing Quit after partial cleanup exits without trashing the app");
+        assert!(!matches!(partial.model.system.uninstall, Uninstall::AppFailed { .. }));
+    }
+
+    #[test]
+    fn package_managed_install_skips_in_app_update_checks() {
+        let mut lantern = lantern();
+        lantern.model.system.package_managed = true;
+        lantern.model.prefs.automatic_updates = true;
+        lantern.started = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        lantern.check_updates();
+        assert!(!lantern.model.system.checking_updates);
+        assert!(lantern.model.toast.as_ref().is_some_and(|t| t.text.contains("same place you installed this package")));
+        lantern.upkeep_tick();
+        assert!(!lantern.model.system.checking_updates);
     }
 }
