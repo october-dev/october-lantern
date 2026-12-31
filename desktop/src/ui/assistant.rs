@@ -352,6 +352,9 @@ fn question(ui: &mut Ui, turn: &AssistantTurn) {
 /// The conversation a task card shows: the agent's live one for the latest task, else what it
 /// last said, without your first message when it's the question above (Swift `TaskCard.messages`).
 fn task_messages<'a>(link: &'a TaskLink, live: Option<&'a [ChatMessage]>) -> &'a [ChatMessage] {
+    if link.kind.as_str() == AgentKind::AIDER {
+        return &[];
+    }
     let all = live.unwrap_or(&link.transcript);
     if link.sent {
         return after_sent(&link.prompt, link.sent_at.as_deref(), all);
@@ -943,6 +946,17 @@ mod tests {
         let live = [message(Role::User, "Something else"), message(Role::Agent, "Sure.")];
         assert_eq!(task_messages(&link, Some(&live[..])), &live[..], "a different first message stays");
         assert!(task_messages(&TaskLink::default(), None).is_empty());
+
+        // Aider task cards on desktop show status/delivery without watched or saved messages,
+        // while Claude task cards still show their messages live and after reopening.
+        let aider_link = TaskLink {
+            kind: AgentKind::new(AgentKind::AIDER),
+            prompt: "Run the tests".into(),
+            transcript: vec![message(Role::Agent, "Old tests passed.")],
+            ..Default::default()
+        };
+        assert!(task_messages(&aider_link, Some(&live[..])).is_empty(), "live Aider task card shows no messages");
+        assert!(task_messages(&aider_link, None).is_empty(), "reopened Aider task card shows no messages");
     }
 
     #[test]
@@ -962,6 +976,40 @@ mod tests {
         assert!(!has("Started Claude Code in me"), "the card replaces the green line");
         assert!(!has("Ask Lantern instead") && has("Ask a follow-up"));
         assert!(!has("Open agent ↗"), "nothing to open once it has ended");
+
+        // An Aider task card keeps agent name, state, and delivery without rendering messages
+        // (neither live watched messages nor saved transcript after reopening).
+        let (_, _, mut aider_fixture) = setup("task");
+        let aider_task = aider_fixture.model.assistant.turns[0].task.as_mut().unwrap();
+        aider_task.kind = AgentKind::new(AgentKind::AIDER);
+        aider_task.agent_id = Some("aider-1".into());
+        aider_fixture.model.agents.push(crate::model::Agent {
+            id: "aider-1".into(),
+            kind: AgentKind::new(AgentKind::AIDER),
+            state: AgentState::Waiting,
+            ..Default::default()
+        });
+        aider_fixture.model.assistant.watched = Some(crate::model::Chat {
+            agent_id: "aider-1".into(),
+            supported: true,
+            messages: vec![ChatMessage { role: Role::Agent, text: "Aider live reply.".into(), at: None }],
+            ..Default::default()
+        });
+        let mut live_view = UiState::default();
+        let (_, _, live_texts) = frame(&ctx, &assets, &aider_fixture.model, &mut aider_fixture.inputs, &mut live_view, Vec::new());
+        assert!(live_texts.iter().any(|(text, _)| text == "Aider"), "Aider header still shows");
+        assert!(live_texts.iter().any(|(text, _)| text == "Finished its turn. Reply below if there's more."), "Aider state still shows");
+        assert!(!live_texts.iter().any(|(text, _)| text.contains("Aider live reply.")), "live watched Aider messages stay hidden");
+        assert!(!live_texts.iter().any(|(text, _)| text.contains("Thesis-final.pdf")), "saved transcript stays hidden live");
+
+        // After Aider exits / chat is reopened: still shows header + closed state, no messages.
+        aider_fixture.model.agents.clear();
+        aider_fixture.model.assistant.watched = None;
+        let mut reopened_view = UiState::default();
+        let (_, _, reopened_texts) = frame(&ctx, &assets, &aider_fixture.model, &mut aider_fixture.inputs, &mut reopened_view, Vec::new());
+        assert!(reopened_texts.iter().any(|(text, _)| text == "Aider"));
+        assert!(reopened_texts.iter().any(|(text, _)| text == "Closed. It isn't running anymore."));
+        assert!(!reopened_texts.iter().any(|(text, _)| text.contains("Thesis-final.pdf")), "reopened Aider card shows no messages");
     }
 
     #[test]
@@ -1302,7 +1350,7 @@ mod tests {
             let update = output.platform_output.accesskit_update.expect("egui emits an accessibility tree when enabled");
             update.nodes.iter().filter_map(|(_, node)| node.label().map(str::to_string)).collect()
         };
-        for kind in ["grok", "goose", "copilot"] {
+        for kind in ["grok", "goose", "aider", "copilot"] {
             model.agents[0].kind = AgentKind::new(kind);
             let names = labels(&ctx, model, inputs, &mut view);
             assert!(names.iter().any(|l| l == "Ask"), "Send stays for a working {kind}: {names:?}");

@@ -392,7 +392,7 @@ final class Assistant: ObservableObject {
     }
 
     /// What Stop would stop: Lantern's own answer while it comes in, else the conversation's agent
-    /// while it works — except Grok, Goose and Copilot, which Escape doesn't stop.
+    /// while it works — except Grok, Goose, Aider and Copilot, which Escape doesn't stop.
     var stoppable: Bool {
         if asking { return true }
         guard let agent = activeAgent, agent.state == .working else { return false }
@@ -400,8 +400,8 @@ final class Assistant: ObservableObject {
     }
 
     /// Stop: Lantern's answer ends where it is; a working agent gets Escape and stays open for
-    /// what you say next. Never Grok, Goose or Copilot: Escape doesn't stop them, so Lantern won't
-    /// claim it did.
+    /// what you say next. Never Grok, Goose, Aider or Copilot: Escape doesn't stop them, so
+    /// Lantern won't claim it did.
     func stop() {
         if asking {
             task?.cancel()
@@ -423,6 +423,19 @@ final class Assistant: ObservableObject {
         return model.agents.first { $0.tmux?.target.hasPrefix("\(session):") ?? false }
     }
 
+    /// Binds an Ask-launched Aider task's initial session (`baselineSource`) once the agent
+    /// snapshot carries `sessionId`, before any `/clear`.
+    static func bindAiderSession(_ sessionId: String?, in link: TaskLink) -> TaskLink {
+        var updated = link
+        if updated.sent != true, updated.kind == AgentKind.aider.rawValue,
+           updated.baselineSource == nil, let sessionId
+        {
+            updated.baselineSource = sessionId
+            updated.baseline = []
+        }
+        return updated
+    }
+
     /// Remembers which agent a task became and what it has said, as its messages arrive.
     func track(_ link: TaskLink, agent: Agent?, read: HistoryRead?) {
         guard let i = turns.lastIndex(where: { $0.task == link }) else { return }
@@ -433,6 +446,7 @@ final class Assistant: ObservableObject {
             let after = link.startedAt.map { " after \(Int(Date().timeIntervalSince($0))) s" } ?? ""
             AppLog.write("Ask Lantern: \(link.kind) task is agent \(agent.id)\(after)")
         }
+        updated = Self.bindAiderSession(agent?.sessionId, in: updated)
         if let read { updated = Self.keeping(read, in: updated) }
         if updated != link { turns[i].task = updated }
     }
@@ -485,15 +499,16 @@ final class Assistant: ObservableObject {
     ///
     /// It must be new: from after the task began (no slack: Lantern notes the time before the
     /// agent can write it), and for a send, not among the entries the session already had when
-    /// Lantern read it just before sending (`baseline`). A copy without a time counts only by
-    /// that second rule. The engine gives a started agent's history only from a session that
-    /// process wrote after it started, so an earlier run's same words aren't in it.
+    /// Lantern read it just before sending (`baseline`). A copy without a time counts for a send
+    /// only by that second rule, and for a started Aider task only when `read.source` matches its
+    /// launch-specific initial session (`baselineSource`, bound from `agent.sessionId` before any
+    /// `/clear`) and the entry is not in `baseline`. Other readers keep the strict timestamp rule.
     static func startIndex(_ link: TaskLink, in read: HistoryRead) -> Int? {
         let known = link.baselineSource == read.source ? link.baseline.map(Set.init) : nil
         let new = { (m: ChatMessage) -> Bool in
             if let known, let id = m.id, known.contains(id) { return false }
             if let fresh = fresh(m, since: link.sentAt ?? link.startedAt, slack: 0) { return fresh }
-            return known != nil
+            return known != nil && (link.sent == true || link.kind == AgentKind.aider.rawValue)
         }
         if link.sent == true {
             return sendIndex(link.prompt, since: nil, in: read.messages, accept: new)
@@ -1374,6 +1389,10 @@ private struct TaskCard: View {
         }
         .padding(.vertical, 4)
         .onChange(of: agent?.id, initial: true) { _, _ in assistant.track(link, agent: agent, read: nil) }
+        .onChange(of: agent?.sessionId) { _, _ in
+            let currentRead = latest && agent?.id == model.watchedAgentId ? model.watchedRead : nil
+            assistant.track(link, agent: agent, read: currentRead)
+        }
         .onChange(of: model.watchedRead) { _, now in
             if latest, let agent, agent.id == model.watchedAgentId { assistant.track(link, agent: agent, read: now) }
         }

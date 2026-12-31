@@ -2,8 +2,8 @@
 import XCTest
 
 /// Stop ends Lantern's answer while it comes in, else sends the working agent Escape — except
-/// Grok, Goose and Copilot, which Escape doesn't stop: no Stop for them while working, and no
-/// "Stopped" claim.
+/// Grok, Goose, Aider and Copilot, which Escape doesn't stop: no Stop for them while working, and
+/// no "Stopped" claim.
 @MainActor
 final class StopTests: XCTestCase {
     /// Held here: Ask holds its model weakly.
@@ -51,6 +51,14 @@ final class StopTests: XCTestCase {
         XCTAssertNil(model.toast, "no key sent, no Stopped toast")
     }
 
+    func testWorkingAiderIsNotStoppableAndStopSendsNothing() {
+        let ask = make([agent("aider:9:9", kind: "aider", state: "working")])
+        ask.open(chat(on: "aider:9:9"))
+        XCTAssertFalse(ask.stoppable, "no Stop for a working Aider")
+        ask.stop()
+        XCTAssertNil(model.toast, "no key sent, no Stopped toast")
+    }
+
     func testWorkingCopilotIsNotStoppableAndStopSendsNothing() {
         let ask = make([agent("copilot:9:9", kind: "copilot", state: "working")])
         ask.open(chat(on: "copilot:9:9"))
@@ -58,7 +66,6 @@ final class StopTests: XCTestCase {
         ask.stop()
         XCTAssertNil(model.toast, "no key sent, no Stopped toast")
     }
-
     func testWorkingClaudeStaysStoppableAndStopSendsEscape() {
         let ask = make([agent("claude:9:9", kind: "claude", state: "working")])
         ask.open(chat(on: "claude:9:9"))

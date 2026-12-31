@@ -23,6 +23,26 @@ pub struct Scanner {
     claude_paths: HashMap<u32, (PathBuf, bool)>,
     /// Codex rollouts found without the process's open files (Windows): path, and whether exact.
     codex_paths: HashMap<u32, (PathBuf, bool)>,
+    /// Aider `.aider.chat.history.md` path per live process, so history matches `--chat-history-file`.
+    aider_paths: HashMap<u32, PathBuf>,
+    /// Last `(state, turn_offset, since)` seen for each Aider process so non-turn writes
+    /// (`> Commit …`, `/add`, `!pwd`, …) don't bump `state_since`, while a new turn with an
+    /// identical reply still gets a fresh timestamp.
+    aider_since: HashMap<u32, AiderSince>,
+    /// Header offset first observed per live Aider process; if another process appends a new
+    /// session header to the same file, this process is marked contested/ambiguous so it never
+    /// inherits the newer conversation.
+    aider_owners: HashMap<u32, AiderOwner>,
+    /// Cached Aider parse results keyed by path and `(file_id, len, mtime)`.
+    aider_cache: HashMap<PathBuf, (u64, u64, std::time::SystemTime, crate::readers::aider::ParsedStatus)>,
+    /// Incremental Aider log index per canonical history path so long sessions never reread the
+    /// prefix on appends and status/history share one consistent boundary state.
+    aider_logs: HashMap<PathBuf, crate::readers::aider::AiderLogIndex>,
+    #[cfg(test)]
+    aider_test_tz: HashMap<u32, String>,
+    /// Last seen conversation boundary offset per Aider PID so `History::source` stays stable even
+    /// if a >3 MiB conversation scrolls its header/clear out of the read window.
+    aider_boundaries: HashMap<u32, (PathBuf, u64)>,
     /// Copilot session log chosen by the latest scan per pid, reused by both status and history.
     copilot_paths: HashMap<u32, CopilotMatch>,
     /// Handle numbers stay with an agent for its whole life; a new agent takes the lowest free one.
@@ -43,6 +63,21 @@ pub struct Scanner {
     recent: Option<(std::time::Instant, Vec<crate::apps::Recent>)>,
 }
 
+struct AiderSince {
+    state: Option<State>,
+    turn_offset: Option<u64>,
+    since: Option<u64>,
+}
+
+pub(crate) struct AiderOwner {
+    pub(crate) path: PathBuf,
+    pub(crate) file_id: u64,
+    pub(crate) generation: u64,
+    pub(crate) header_offset: Option<u64>,
+    pub(crate) header_stamp: Option<String>,
+    pub(crate) contested: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CopilotMatch {
     Exact(PathBuf),
@@ -57,7 +92,6 @@ pub(crate) struct CopilotScanInput<'a> {
     pub(crate) start_time: u64,
     pub(crate) copilot_home: Option<&'a str>,
 }
-
 #[derive(PartialEq)]
 enum HistoryStamp {
     File(Kind, PathBuf, u64, u64, std::time::SystemTime),
@@ -71,6 +105,23 @@ fn is_helper(kind: Kind, args: &[String]) -> bool {
         Kind::Claude => (&["daemon", "mcp"], &["--bg-pty-host", "--bg-spare", "--chrome-native-host", "-p", "--print"]),
         Kind::Codex => (&["exec", "e", "mcp", "mcp-server", "app-server", "login", "logout", "proto"], &[]),
         Kind::Opencode => (&["serve", "run", "mcp"], &[]),
+        Kind::Aider => (
+            &[],
+            &[
+                "-m",
+                "--msg",
+                "--message",
+                "-f",
+                "--message-file",
+                "--commit",
+                "--lint",
+                "--test",
+                "--apply",
+                "--show-repo-map",
+                "--show-prompts",
+                "--exit",
+            ],
+        ),
         // GitHub Copilot's one-shot and server modes (`--prompt=PROMPT` is a documented
         // spelling; `--server`/`--headless` are SDK server startup, not interactive, whereas
         // standalone `--remote` enables remote control of an interactive session). This runs
@@ -83,7 +134,10 @@ fn is_helper(kind: Kind, args: &[String]) -> bool {
     };
     // `--flag=value` spells the same flag.
     args.first().is_some_and(|a| subcommands.contains(&a.as_str()))
-        || args.iter().any(|a| flags.contains(&a.split('=').next().unwrap_or(a.as_str())))
+        || args.iter().any(|a| {
+            flags.contains(&a.split('=').next().unwrap_or(a.as_str()))
+                || (kind == Kind::Aider && (a.starts_with("-m") || a.starts_with("-f")) && a.len() > 2 && !a.starts_with("--"))
+        })
 }
 
 const INTERPRETERS: [&str; 5] = ["node", "bun", "deno", "python", "uv"];
@@ -380,6 +434,14 @@ impl Scanner {
             transcripts: Transcripts::default(),
             claude_paths: HashMap::new(),
             codex_paths: HashMap::new(),
+            aider_paths: HashMap::new(),
+            aider_since: HashMap::new(),
+            aider_owners: HashMap::new(),
+            aider_cache: HashMap::new(),
+            aider_logs: HashMap::new(),
+            #[cfg(test)]
+            aider_test_tz: HashMap::new(),
+            aider_boundaries: HashMap::new(),
             copilot_paths: HashMap::new(),
             handles: HashMap::new(),
             opencode_cache: HashMap::new(),
@@ -429,6 +491,12 @@ impl Scanner {
         self.transcripts.forget_pids(&[live.clone(), children].concat());
         self.claude_paths.retain(|pid, _| live.contains(pid));
         self.codex_paths.retain(|pid, _| live.contains(pid));
+        self.aider_paths.retain(|pid, _| live.contains(pid));
+        self.aider_since.retain(|pid, _| live.contains(pid));
+        self.aider_owners.retain(|pid, _| live.contains(pid));
+        self.aider_boundaries.retain(|pid, _| live.contains(pid));
+        self.aider_cache.retain(|path, _| self.aider_paths.values().any(|p| p == path));
+        self.aider_logs.retain(|path, _| self.aider_paths.values().any(|p| p == path));
         self.handles.retain(|pid, (kind, _)| agents.iter().any(|(p, k)| p.pid == *pid && k == kind));
         self.opencode_cache.retain(|pid, _| live.contains(pid));
         self.goose_cache.retain(|pid, _| live.contains(pid));
@@ -566,6 +634,7 @@ impl Scanner {
         self.app_handles.retain(|id, _| ids.contains(id));
         self.transcripts.prune_stale();
         hide_ambiguous(&mut out);
+        hide_ambiguous_aider(&mut out, &self.aider_paths, &mut self.aider_owners);
         out
     }
 
@@ -699,6 +768,7 @@ impl Scanner {
                     .or_else(|| self.codex_paths.get(&agent.pid).map(|(p, _)| p.clone()))
                     .map(|p| (Kind::Codex, p)),
                 Kind::Muse => self.transcripts.muse_path_for_pid(agent.pid).map(|p| (Kind::Muse, p)),
+                Kind::Aider => self.aider_paths.get(&agent.pid).cloned().map(|p| (Kind::Aider, p)),
                 Kind::Copilot => match self.copilot_paths.get(&agent.pid) {
                     Some(CopilotMatch::Exact(p) | CopilotMatch::Guessed(p)) => Some((Kind::Copilot, p.clone())),
                     _ => None,
@@ -758,6 +828,55 @@ impl Scanner {
         // earlier process's, which isn't this agent's history. (A session it resumed shows from
         // its first write.) Status keeps its own minute of tolerance.
         let modified_ms = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        if kind == Kind::Aider {
+            let norm = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let already_owned = self.aider_owners.get(&agent.pid).is_some_and(|e| e.path == norm);
+            if self.aider_owners.get(&agent.pid).is_some_and(|e| e.path == norm && e.contested) {
+                return None;
+            }
+            let started_ms = self.started_at_ms(agent);
+            if !already_owned && started_ms > 0 && modified_ms < started_ms {
+                return Some(Ok(Default::default()));
+            }
+            let stamp = HistoryStamp::File(kind, norm.clone(), crate::platform::file_id(&metadata), metadata.len(), modified);
+            if let Some((old, messages)) = self.history_cache.get(&agent.id)
+                && *old == stamp
+            {
+                return Some(Ok(messages.clone()));
+            }
+            let index = self.aider_logs.entry(norm.clone()).or_default();
+            let Some(hist) = crate::readers::aider::history_indexed(index, &norm) else {
+                return Some(Err(crate::history::ReadFailed));
+            };
+            if hist.header_offset.is_none() {
+                // Empty or partial new file with no complete session header yet: don't record a
+                // headerless owner; wait until the first complete header lands.
+                return Some(Ok(Default::default()));
+            }
+            if !self.check_aider_owner(
+                agent.pid,
+                agent.start_time,
+                &norm,
+                hist.file_id,
+                hist.generation,
+                hist.header_offset,
+                hist.header_stamp.as_deref(),
+            ) {
+                return None;
+            }
+            let boundary = match hist.boundary_offset {
+                Some(off) => {
+                    self.aider_boundaries.insert(agent.pid, (norm.clone(), off));
+                    off
+                }
+                None => self.aider_boundaries.get(&agent.pid).filter(|(p, _)| *p == norm).map(|(_, off)| *off).unwrap_or(0),
+            };
+            let stamp_part = hist.header_stamp.as_deref().unwrap_or("");
+            let source_key = format!("{}@{}@{stamp_part}@{boundary}", norm.to_string_lossy(), hist.file_id);
+            let history = crate::history::History::of(&source_key, hist.chat);
+            self.remember_history(&agent.id, stamp, &history);
+            return Some(Ok(history));
+        }
         if !exact && modified_ms < self.started_at_ms(agent) {
             return Some(Ok(Default::default()));
         }
@@ -788,11 +907,15 @@ impl Scanner {
     /// says (a file an earlier process wrote in the same second as this one started is still
     /// before it), else its whole second.
     fn started_at_ms(&self, agent: &Agent) -> u64 {
-        match self.started_ms.get(&agent.pid) {
+        self.started_ms_for(agent.pid, agent.start_time)
+    }
+
+    fn started_ms_for(&self, pid: u32, start_time: u64) -> u64 {
+        match self.started_ms.get(&pid) {
             // The same process (its whole-second start matches), and a millisecond time that agrees
             // with it (Linux works out boot time two ways, which can differ by a second).
-            Some(&(secs, ms)) if secs == agent.start_time && ms > 0 && (ms / 1000).abs_diff(secs) <= 1 => ms,
-            _ => agent.start_time.saturating_mul(1000),
+            Some(&(secs, ms)) if secs == start_time && ms > 0 && (ms / 1000).abs_diff(secs) <= 1 => ms,
+            _ => start_time.saturating_mul(1000),
         }
     }
 
@@ -913,6 +1036,72 @@ impl Scanner {
                     None => (Some(idle()), SessionMatch::None),
                 }
             }
+            Kind::Aider => {
+                let Some(cwd) = p.cwd.as_deref() else { return (None, SessionMatch::None) };
+                match crate::readers::aider::session_file(cwd, p.start_time, args) {
+                    Some((path, exact)) => {
+                        let norm = path.canonicalize().unwrap_or_else(|_| path.clone());
+                        self.aider_paths.insert(p.pid, norm.clone());
+                        let already_owned = self.aider_owners.get(&p.pid).is_some_and(|e| e.path == norm);
+                        if self.aider_owners.get(&p.pid).is_some_and(|e| e.path == norm && e.contested) {
+                            // Already contested: avoid opening or parsing a log whose contents cannot be published.
+                            return (None, SessionMatch::Ambiguous);
+                        }
+                        let started_ms = self.started_ms_for(p.pid, p.start_time);
+                        let mtime_ms = std::fs::metadata(&norm)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64);
+                        if !already_owned && started_ms > 0 && mtime_ms.is_some_and(|m| m < started_ms) {
+                            // File was last written before this process started: don't publish an
+                            // earlier process's title, answer, or Waiting state before this run writes.
+                            return (Some(idle()), SessionMatch::None);
+                        }
+                        let Some(mut parsed) = self.parse_aider(&norm) else {
+                            return (None, SessionMatch::None);
+                        };
+                        if parsed.header_offset.is_none() {
+                            // Empty or partial new file with no complete header yet: stay Idle
+                            // without locking a permanent headerless owner.
+                            return (Some(idle()), SessionMatch::None);
+                        }
+                        if !self.check_aider_owner(
+                            p.pid,
+                            p.start_time,
+                            &norm,
+                            parsed.file_id,
+                            parsed.generation,
+                            parsed.header_offset,
+                            parsed.header_stamp.as_deref(),
+                        ) {
+                            return (None, SessionMatch::Ambiguous);
+                        }
+                        if let Some(owner) = self.aider_owners.get(&p.pid)
+                            && let Some(off) = owner.header_offset
+                        {
+                            let stamp_part = owner.header_stamp.as_deref().unwrap_or("");
+                            parsed.status.session_id = Some(crate::history::source_id(&format!(
+                                "{}@{}@{stamp_part}@{off}",
+                                norm.to_string_lossy(),
+                                owner.file_id
+                            )));
+                        }
+                        self.stabilize_aider_since(p.pid, parsed.turn_offset, &mut parsed.status);
+                        let m = if exact { SessionMatch::Exact } else { SessionMatch::Guessed };
+                        found(Some(parsed.status), m)
+                    }
+                    None => {
+                        self.aider_paths.remove(&p.pid);
+                        self.aider_since.remove(&p.pid);
+                        self.aider_boundaries.remove(&p.pid);
+                        // Keep `aider_owners` while `p.pid` is still live so a temporary removal
+                        // followed by recreating the log with another run's header cannot let the
+                        // original process inherit the new run.
+                        (Some(idle()), SessionMatch::None)
+                    }
+                }
+            }
             Kind::Opencode => {
                 // One database for every session: cache per (process, database change).
                 let (Some(stamp), Some(cwd)) = (crate::readers::opencode::stamp(), p.cwd.as_deref()) else {
@@ -952,7 +1141,284 @@ impl Scanner {
             _ => (None, SessionMatch::None),
         }
     }
+    fn parse_aider(&mut self, path: &std::path::Path) -> Option<crate::readers::aider::ParsedStatus> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        let len = meta.len();
+        let fid = crate::platform::file_id(&meta);
+        if let Some((cached_fid, cached_len, cached_mod, parsed)) = self.aider_cache.get(path)
+            && *cached_fid == fid
+            && *cached_len == len
+            && *cached_mod == modified
+        {
+            return Some(parsed.clone());
+        }
+        let mtime = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let index = self.aider_logs.entry(path.to_path_buf()).or_default();
+        let parsed = crate::readers::aider::parse_meta_indexed(index, path, mtime)?;
+        self.aider_cache.insert(path.to_path_buf(), (parsed.file_id, len, modified, parsed.clone()));
+        Some(parsed)
+    }
 
+    fn aider_tz(&self, pid: u32) -> Option<String> {
+        #[cfg(test)]
+        if let Some(tz) = self.aider_test_tz.get(&pid) {
+            return Some(tz.clone());
+        }
+        self.environ(pid, "TZ")
+    }
+
+    fn aider_now_secs(&self) -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    }
+
+    /// Verifies and records session header ownership for a live Aider PID once the file has been
+    /// written since that process started.
+    ///
+    /// - Once a PID owns `header_offset`, any subsequent change to `header_offset` marks the PID
+    ///   permanently contested (another Aider process appended a new session header).
+    /// - On first observation of a PID, resolves all indexed headers in the writer process's `TZ`
+    ///   (via `Scanner::environ` + `chrono-tz`, or engine local time when unset) with explicit
+    ///   handling for unknown zones and DST two-instant ambiguity:
+    ///   - If 2+ headers were written at/after `start_time`, multiple plausible writers exist
+    ///     (e.g. an interactive Aider plus an already-exited one-off run) -> contested.
+    ///   - If the latest header is strictly before `start_time`, do not attach this process to an
+    ///     earlier run's session.
+    ///   - A single header at/after `start_time` is accepted regardless of startup duration (no
+    ///     arbitrary upper-bound timeout).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_aider_owner(
+        &mut self,
+        pid: u32,
+        start_time: u64,
+        path: &std::path::Path,
+        file_id: u64,
+        generation: u64,
+        header_offset: Option<u64>,
+        header_stamp: Option<&str>,
+    ) -> bool {
+        let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(entry) = self.aider_owners.get_mut(&pid)
+            && entry.path == norm
+        {
+            if entry.contested {
+                return false;
+            }
+            if entry.file_id != file_id || entry.generation != generation || entry.header_stamp.as_deref() != header_stamp {
+                // Underlying file was replaced or truncated while this PID was live (even if the
+                // new file's first header lands at the same offset): invalidate ownership.
+                entry.contested = true;
+                return false;
+            }
+            match (entry.header_offset, header_offset) {
+                (Some(prev), Some(curr)) if prev != curr => {
+                    entry.contested = true;
+                    return false;
+                }
+                (None, Some(_)) => {
+                    entry.contested = true;
+                    return false;
+                }
+                _ => return true,
+            }
+        }
+        if start_time > 0
+            && let Some(index) = self.aider_logs.get(&norm)
+        {
+            let tz = self.aider_tz(pid);
+            let now_secs = self.aider_now_secs();
+            let headers = index.headers();
+            let mut plausible_after = 0usize;
+            let mut any_unknown = false;
+            for (_, stamp) in headers {
+                let ht = crate::readers::aider::header_instants(stamp, tz.as_deref());
+                match crate::readers::aider::instant_at_or_after(&ht, start_time, now_secs) {
+                    Some(true) => plausible_after += 1,
+                    Some(false) => {}
+                    None => any_unknown = true,
+                }
+            }
+            if any_unknown && let Some((_, latest_stamp)) = headers.last() {
+                let elapsed = (now_secs - start_time as i64).max(0);
+                if let Ok(latest_ndt) = chrono::NaiveDateTime::parse_from_str(latest_stamp, "%Y-%m-%d %H:%M:%S") {
+                    let mut within_elapsed = 0usize;
+                    for (_, stamp) in headers {
+                        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S") {
+                            let diff = (latest_ndt - ndt).num_seconds();
+                            if diff >= 0 && diff <= elapsed {
+                                within_elapsed += 1;
+                            }
+                        }
+                    }
+                    plausible_after = plausible_after.max(within_elapsed);
+                }
+            }
+            if plausible_after >= 2 {
+                self.aider_owners
+                    .insert(pid, AiderOwner { path: norm, file_id, generation, header_offset: None, header_stamp: None, contested: true });
+                return false;
+            }
+            if let Some((_, latest_stamp)) = headers.last() {
+                let ht = crate::readers::aider::header_instants(latest_stamp, tz.as_deref());
+                if crate::readers::aider::instant_at_or_after(&ht, start_time, now_secs) == Some(false) {
+                    return false;
+                }
+            }
+        }
+        self.aider_owners.insert(
+            pid,
+            AiderOwner { path: norm, file_id, generation, header_offset, header_stamp: header_stamp.map(String::from), contested: false },
+        );
+        true
+    }
+
+    /// Keeps `status.since` unchanged when Aider appends non-turn lines (`> Commit …`, `/add`,
+    /// `!pwd`, …) that leave the state and last state-changing record offset identical, while
+    /// updating `since` on any new turn even if the reply text repeats.
+    pub(crate) fn stabilize_aider_since(&mut self, pid: u32, turn_offset: Option<u64>, status: &mut SessionStatus) {
+        if let Some(prev) = self.aider_since.get(&pid)
+            && prev.state == status.state
+            && prev.turn_offset == turn_offset
+        {
+            status.since = prev.since;
+        } else {
+            self.aider_since.insert(pid, AiderSince { state: status.state, turn_offset, since: status.since });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scan_aider_procs(&mut self, procs: &[Proc]) -> Vec<Agent> {
+        let live: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+        self.aider_paths.retain(|pid, _| live.contains(pid));
+        self.aider_since.retain(|pid, _| live.contains(pid));
+        self.aider_owners.retain(|pid, _| live.contains(pid));
+        self.aider_boundaries.retain(|pid, _| live.contains(pid));
+        self.aider_cache.retain(|path, _| self.aider_paths.values().any(|p| p == path));
+        self.aider_logs.retain(|path, _| self.aider_paths.values().any(|p| p == path));
+        self.started_ms = procs.iter().map(|p| (p.pid, (p.start_time, p.start_ms))).collect();
+        let mut out = Vec::new();
+        for p in procs {
+            let args = p.cmd.get(1..).unwrap_or(&[]);
+            let (transcript, session_match) = self.transcript_status(p, Kind::Aider, args, None, None);
+            let (status, source) = merge(None, transcript);
+            out.push(Agent {
+                id: format!("aider:{}:{}", p.pid, p.start_time),
+                kind: Kind::Aider,
+                handle: format!("aider-{}", p.pid),
+                pid: p.pid,
+                start_time: p.start_time,
+                exe: None,
+                comm: "aider".to_string(),
+                tty: None,
+                cwd: p.cwd.as_ref().map(|c| c.to_string_lossy().into_owned()),
+                project: None,
+                title: status.title,
+                session_id: status.session_id,
+                session_match,
+                state: status.state.unwrap_or(State::Unknown),
+                state_since: status.since,
+                last_message: status.last_message,
+                question: status.question,
+                question_kind: status.question_kind,
+                question_detail: status.question_detail,
+                prompt_id: status.prompt_id,
+                choices: status.choices,
+                transcript: None,
+                bus_id: None,
+                source: None,
+                live: true,
+                host: None,
+                tmux: None,
+                can_reply: false,
+                route: Route::None,
+                state_source: source,
+            });
+        }
+        hide_ambiguous_aider(&mut out, &self.aider_paths, &mut self.aider_owners);
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aider_boundaries_len(&self) -> usize {
+        self.aider_boundaries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aider_read_stats(&self, path: &std::path::Path) -> (u64, u64, u64) {
+        let norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.aider_logs.get(&norm).map(|i| i.read_stats()).unwrap_or((0, 0, 0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_aider_test_env(&mut self, pid: u32, tz: &str) {
+        self.aider_test_tz.insert(pid, tz.to_string());
+    }
+}
+
+fn clear_ambiguous(a: &mut Agent) {
+    a.session_match = SessionMatch::Ambiguous;
+    a.state = State::Unknown;
+    a.state_since = None;
+    a.last_message = None;
+    a.question = None;
+    a.question_kind = None;
+    a.question_detail = None;
+    a.prompt_id = None;
+    a.choices = None;
+    a.title = None;
+    a.session_id = None;
+}
+
+/// Any two live Aider processes resolving to the same history file — whether guessed/guessed,
+/// explicit/guessed, or explicit/explicit — cannot claim exclusive ownership of it, so mark all
+/// of them ambiguous and contested so neither can inherit mixed turns whichever process exits
+/// first.
+pub(crate) fn hide_ambiguous_aider(agents: &mut [Agent], paths: &HashMap<u32, PathBuf>, owners: &mut HashMap<u32, AiderOwner>) {
+    let mut norm_paths: HashMap<u32, PathBuf> = HashMap::new();
+    let mut shared: HashMap<PathBuf, usize> = HashMap::new();
+    for a in agents.iter().filter(|a| a.kind == Kind::Aider) {
+        if let Some(path) = paths.get(&a.pid) {
+            let norm = path.canonicalize().unwrap_or_else(|_| path.clone());
+            *shared.entry(norm.clone()).or_default() += 1;
+            norm_paths.insert(a.pid, norm);
+        }
+    }
+    for a in agents.iter_mut() {
+        if a.kind != Kind::Aider {
+            continue;
+        }
+        let Some(norm) = norm_paths.get(&a.pid) else { continue };
+        if shared.get(norm).copied().unwrap_or(0) > 1 {
+            owners
+                .entry(a.pid)
+                .and_modify(|o| {
+                    if o.path == *norm {
+                        o.contested = true;
+                    } else {
+                        *o = AiderOwner {
+                            path: norm.clone(),
+                            file_id: 0,
+                            generation: 0,
+                            header_offset: None,
+                            header_stamp: None,
+                            contested: true,
+                        };
+                    }
+                })
+                .or_insert_with(|| AiderOwner {
+                    path: norm.clone(),
+                    file_id: 0,
+                    generation: 0,
+                    header_offset: None,
+                    header_stamp: None,
+                    contested: true,
+                });
+            clear_ambiguous(a);
+        }
+    }
+}
+
+impl Scanner {
     /// Resolve Copilot session logs for all live Copilot processes in one scan: exact marker
     /// matches first, then folder guesses that never reuse a log already matched exactly to
     /// another live process (regardless of scan order).
@@ -1031,17 +1497,7 @@ pub(crate) fn hide_ambiguous(agents: &mut [Agent]) {
     for a in agents.iter_mut() {
         let crowded = a.cwd.as_ref().is_some_and(|c| shared.get(&(a.kind, c.clone())).copied().unwrap_or(0) > 1);
         if crowded && a.session_match == SessionMatch::Guessed && a.state_source != StateSource::Hook {
-            a.session_match = SessionMatch::Ambiguous;
-            a.state = State::Unknown;
-            a.state_since = None;
-            a.last_message = None;
-            a.question = None;
-            a.question_kind = None;
-            a.question_detail = None;
-            a.prompt_id = None;
-            a.choices = None;
-            a.title = None;
-            a.session_id = None;
+            clear_ambiguous(a);
         }
     }
 }
