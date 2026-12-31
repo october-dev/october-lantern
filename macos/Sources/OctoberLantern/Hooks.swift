@@ -9,6 +9,7 @@ final class Hooks: ObservableObject {
     @Published private(set) var claude = false
     @Published private(set) var claudeOutdated = false
     @Published private(set) var codex = false
+    @Published private(set) var codexOutdated = false
     @Published private(set) var busy = false
     /// The status has been read at least once (until then, off only means not known yet).
     @Published private(set) var checked = false
@@ -16,12 +17,15 @@ final class Hooks: ObservableObject {
     /// Fully set up for both agents.
     var installed: Bool { claude && codex }
     /// Some of Lantern's hooks are present.
-    var anyInstalled: Bool { claude || claudeOutdated || codex }
+    var anyInstalled: Bool { claude || claudeOutdated || codex || codexOutdated }
+    /// Either agent has an older Lantern hook set missing newer events.
+    var anyOutdated: Bool { claudeOutdated || codexOutdated }
 
     private struct Status: Decodable {
         let claude: Bool
         let claudeOutdated: Bool?
         let codex: Bool
+        let codexOutdated: Bool?
     }
 
     func refresh() {
@@ -32,6 +36,7 @@ final class Hooks: ObservableObject {
             claude = status.claude
             claudeOutdated = status.claudeOutdated ?? false
             codex = status.codex
+            codexOutdated = status.codexOutdated ?? false
             checked = true
         }
     }

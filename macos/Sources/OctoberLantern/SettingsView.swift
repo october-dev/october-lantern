@@ -245,7 +245,7 @@ struct HooksSetting: View {
 
     var body: some View {
         LabeledContent("Claude Code") { state(on: hooks.claude, outdated: hooks.claudeOutdated) }
-        LabeledContent("Codex") { state(on: hooks.codex, outdated: false) }
+        LabeledContent("Codex") { state(on: hooks.codex, outdated: hooks.codexOutdated) }
         HStack {
             if hooks.busy { ProgressView().controlSize(.small) }
             Spacer()
@@ -253,7 +253,7 @@ struct HooksSetting: View {
                 Button("Turn Off") { run(false) }.disabled(hooks.busy)
             }
             if !hooks.installed {
-                Button(hooks.claudeOutdated ? "Update" : hooks.anyInstalled ? "Turn On for Both" : "Turn On") { run(true) }
+                Button(hooks.anyOutdated ? "Update" : hooks.anyInstalled ? "Turn On for Both" : "Turn On") { run(true) }
                     .disabled(hooks.busy)
             }
         }
@@ -261,7 +261,7 @@ struct HooksSetting: View {
             Label(error, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        Text("Claude Code and Codex tell Lantern the moment they finish or need permission. Lantern backs up ~/.claude/settings.json and ~/.codex/config.toml before changing them, and restores them when you turn this off. Restart running agents afterwards.")
+        Text("Claude Code and Codex tell Lantern the moment they finish or need permission. Lantern backs up ~/.claude/settings.json, ~/.codex/hooks.json and ~/.codex/config.toml before changing them, and restores them when you turn this off. Restart running agents afterwards.")
             .font(.caption).foregroundStyle(.secondary)
     }
 

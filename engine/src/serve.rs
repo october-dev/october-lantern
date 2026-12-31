@@ -888,12 +888,13 @@ pub enum Answer {
     Picks { picks: Vec<Vec<usize>> },
 }
 
-/// The keys that give `answer` in the agent's terminal, as Claude Code's prompts take them:
-/// a permission's options are 1 (yes), 2 (don't ask again, when offered) and Escape; a plan's 1
-/// and Escape. Claude's questions take an option's number; one single-choice question is answered
-/// by it, otherwise each pick-many question is ticked and left with Tab, and 1 submits them all.
-/// A single-choice question showing a draft beside its options takes the number as a move to that
-/// option, and Enter picks it.
+/// The keys that give `answer` in the agent's terminal:
+/// - Claude Code: permission options are 1 (yes), 2 (don't ask again, when offered) and Escape;
+///   a plan's are 1 and Escape. Claude's questions take an option's number; one single-choice
+///   question is answered by it, otherwise each pick-many question is ticked and left with Tab,
+///   and 1 submits them all. A single-choice question showing a draft beside its options takes
+///   the number as a move to that option, and Enter picks it.
+/// - Codex CLI: approval modal shortcuts are `y` (approve once) and Escape (decline).
 pub(crate) fn answer_keys(agent: &Agent, answer: &Answer) -> Result<Vec<deliver::Key>, Outcome> {
     use deliver::Key;
     let bad = |m: &str| Outcome::failed("bad_request", m.to_string());
@@ -901,6 +902,7 @@ pub(crate) fn answer_keys(agent: &Agent, answer: &Answer) -> Result<Vec<deliver:
     let choices = agent.choices.clone().unwrap_or_default();
     match (agent.question_kind, answer) {
         (Some(QuestionKind::Permission | QuestionKind::Plan | QuestionKind::Choice), Answer::No) => Ok(vec![Key::Escape]),
+        (Some(QuestionKind::Permission), Answer::Yes) if agent.kind == Kind::Codex => Ok(vec![Key::Char('y')]),
         (Some(QuestionKind::Permission | QuestionKind::Plan), Answer::Yes) => Ok(vec![Key::Char('1')]),
         (Some(QuestionKind::Permission), Answer::Always) if choices.always.is_some() => Ok(vec![Key::Char('2')]),
         (Some(QuestionKind::Choice), Answer::Picks { picks }) => {
