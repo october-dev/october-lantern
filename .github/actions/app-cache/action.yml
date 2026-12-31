@@ -1,0 +1,17 @@
+name: Cache the app build
+description: >-
+  Caches a target folder that the engine and the desktop app share. rust-cache's own cleanup keeps
+  only what every listed crate uses, so this caches the folder whole, without the two crates' own
+  output, which each run rebuilds. Only main saves it.
+
+runs:
+  using: composite
+  steps:
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          engine
+          desktop
+        cache-targets: false
+        cache-directories: ${{ github.workspace }}/build/target
+        save-if: ${{ github.ref == 'refs/heads/main' }}
